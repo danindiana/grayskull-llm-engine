@@ -1,0 +1,54 @@
+# Live Grayskull Fan & Thermal Telemetry Snapshot (spinoza, idle @ 15W / 250 MHz)
+
+## Device 0: Grayskull e150 (ARC FW 1.7.0.0, Bundle 80.17.0.0)
+  board_id          = 0x10000361171a0fe
+  asic_temperature  = 26.62 C (raw=0x36701aa)
+  board_temperature = 0x0
+  vreg_temperature  = 0x0
+  fan_speed         = 255 (0xff)  <-- static 0xFF sentinel (no PWM modulation)
+  m3_app_fw_version = 0x0  <-- no BMC/M3 MCU on Grayskull
+  tdp               = 15 W / max 170 W
+  aiclk             = 250 MHz / max 1202 MHz
+
+## Device 1: Grayskull e75 (ARC FW 1.7.0.0, Bundle 80.17.0.0)
+  board_id          = 0x10000741171f143
+  asic_temperature  = 33.62 C (raw=0x426021a)
+  board_temperature = 0x0
+  vreg_temperature  = 0x0
+  fan_speed         = 255 (0xff)  <-- static 0xFF sentinel (no PWM modulation)
+  m3_app_fw_version = 0x0  <-- no BMC/M3 MCU on Grayskull
+  tdp               = 15 W / max 56 W
+  aiclk             = 250 MHz / max 1000 MHz
+
+## Sysfs hwmon attributes for PCI 0000:01:00.0
+  curr1_input      = 19000
+  curr1_label      = current
+  curr1_max        = 300000
+  in0_input        = 740
+  in0_label        = vcore
+  in0_max          = 930
+  name             = grayskull
+  power1_input     = 15000000
+  power1_label     = power
+  power1_max       = 170000000
+  temp1_input      = 27264
+  temp1_label      = asic_temp
+  temp1_max        = 75000
+  uevent           = 
+
+## Sysfs hwmon attributes for PCI 0000:10:00.0
+  curr1_input      = 19000
+  curr1_label      = current
+  curr1_max        = 170000
+  in0_input        = 740
+  in0_label        = vcore
+  in0_max          = 840
+  name             = grayskull
+  power1_input     = 15000000
+  power1_label     = power
+  power1_max       = 56000000
+  temp1_input      = 34432
+  temp1_label      = asic_temp
+  temp1_max        = 75000
+  uevent           = 
+

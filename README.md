@@ -268,6 +268,7 @@ Splitting all 36 layers of `Qwen2.5-3B-Instruct` across `e75` + `e150` pools **1
 - [`patches/02_tt_metal_v055_grayskull_typecast.patch`](patches/02_tt_metal_v055_grayskull_typecast.patch): Unified diff against `tt-metal v0.55.0` (`ttnn/cpp/ttnn/operations/copy.hpp`) routing the 2-dtype `ttnn::typecast` overload on Grayskull to `ttnn::experimental::typecast`.
 - [`patches/03_tt_kmd_umd_h2d_dma_blueprint.md`](patches/03_tt_kmd_umd_h2d_dma_blueprint.md): Source-line-referenced audit of `tt-kmd/grayskull.c` (`BAR0` WC TLB PIO vs bus-mastering DMA) explaining the `3.8×` H2D/D2H asymmetry and blueprint for device-pulled H2D DMA + `pci_p2pdma`.
 - [`patches/04_tt_metal_v055_grayskull_sdpa_decode_fix.patch`](patches/04_tt_metal_v055_grayskull_sdpa_decode_fix.patch): Real unified fix for the `tt_llk_grayskull/common/inc/ckernel_defs.h` `#define TILE_HEIGHT (32)` / `FACE_WIDTH (16)` macro collision that breaks `sdpa_decode` TRISC JIT compilation on Grayskull.
+- [`hardware_notes/fan_control/`](hardware_notes/fan_control/README.md): Forensic audit of Grayskull (`e75`/`e150`) fan modulation & missing thermal hysteresis (`fan_speed = 0xFF`, `m3_app_fw = 0x0`, read-only `hwmon`), live telemetry snapshot, and motherboard-PWM `fancontrol` template bound to `grayskull` `temp1_input`.
 
 ---
 
