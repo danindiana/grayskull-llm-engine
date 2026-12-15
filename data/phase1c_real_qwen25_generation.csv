@@ -1,0 +1,5 @@
+card,model,dtype,prompt_tokens,decode_tokens,prefill_ms,prefill_tps,decode_ms,decode_tps
+e75,Qwen2.5-0.5B-Instruct,BFP8,36,39,1499.12,24.01,4700.28,8.30
+e75,Qwen2.5-0.5B-Instruct,BFP4,36,29,1050.25,34.28,3368.44,8.61
+e150,Qwen2.5-3B-Instruct,BFP8,36,39,1657.68,21.72,8847.66,4.41
+e150,Qwen2.5-3B-Instruct,BFP4,36,39,1222.74,29.44,8953.88,4.36

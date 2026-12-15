@@ -1,0 +1,14 @@
+=== Pipeline e75_to_e150_15p21L ===
+Prefill: 8.61999 tok/s | Decode: 3.23732 tok/s | Avg Handoff: 0.606773 ms
+Output: Dynamic Random Access Memory (DRAM) has a limited bandwidth, which constrains the speed at which data can be read from and written to it. This bottleneck slows
+
+=== Pipeline e150_to_e75_21p15L ===
+Prefill: 46.5017 tok/s | Decode: 4.11336 tok/s | Avg Handoff: 0.725838 ms
+Output: Dynamic Random Access Memory (DRAM) has a fixed bandwidth, which limits the rate at which data can be read from or written to it. Since Language Model (
+
+=== Solo e150 Qwen2.5-3B-Instruct Baseline (4.54072 tok/s) ===
+Dynamic Random Access Memory (DRAM) has a relatively fixed bandwidth, which limits the rate at which large numbers of tokens can be generated in a Language Model (LLM) due to the sequential nature of DRAM access, leading to bottlene
+
+=== Dual-Card Speculative Decoding K=4 (3.78688 tok/s, 0.833982x, ExactMatch=YES) ===
+Dynamic Random Access Memory (DRAM) has a relatively fixed bandwidth, which limits the rate at which large numbers of tokens can be generated in a Language Model (LLM) due to the sequential nature of DRAM access, leading to bottlene
+

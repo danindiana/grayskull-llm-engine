@@ -1,0 +1,16 @@
+=== Qwen2.5-0.5B-Instruct (BFP8) on e75 ===
+Prefill: 24.0141 tok/s | Decode: 8.29738 tok/s
+Output: DRAM bandwidth limitations limit LLM token generation because LLMs, like neural networks, require a large amount of memory to store and process the vast amount of data they need to process. DRAM,
+
+=== Qwen2.5-0.5B-Instruct (BFP4) on e75 ===
+Prefill: 34.2776 tok/s | Decode: 8.60932 tok/s
+Output: DRAM bandwidth limits LLM token generation because LLMs require large amounts of memory to store and manipulate the token, which can consume significant bandwidth.<|im_end|>
+
+=== Qwen2.5-3B-Instruct (BFP8) on e150 ===
+Prefill: 21.7171 tok/s | Decode: 4.40795 tok/s
+Output: Dynamic Random Access Memory (DRAM) has a relatively fixed bandwidth, which limits the rate at which large numbers of tokens can be generated in a Language Model (LLM) due to the sequential nature of
+
+=== Qwen2.5-3B-Instruct (BFP4) on e150 ===
+Prefill: 29.4421 tok/s | Decode: 4.35565 tok/s
+Output: Dynamic Random Access Memory (DRAM) has a limited bandwidth, which constrains the speed at which tokens can be generated in Large Language Models (LLMs) due to the need to read and write data
+

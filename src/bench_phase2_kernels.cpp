@@ -1,0 +1,285 @@
+// ============================================================================
+// Phase 2: Custom Bare-Metal RISC-V Tensix L1 Fused Kernels on Grayskull
+//   2A. Single-Pass Fused L1 SwiGLU (SiLU(gate) * up) vs Unfused ttnn::silu + mul
+//       across ALL 108 cores (e150) & 88 cores (e75) — zero intermediate DRAM!
+//   2B. 2D-Torus Hardware Multicast Activation Broadcast (1 DRAM read -> 99/80 cores)
+//       vs Naive All-Cores Unicast DRAM Read across Qwen2.5-0.5B/3B & Llama-7B dims!
+// ============================================================================
+#include "gllm_common.hpp"
+#include <tt-metalium/work_split.hpp>
+
+using namespace gllm;
+using namespace tt::tt_metal;
+
+static void run_phase2a_fused_swiglu(IDevice* dev, const std::string& card_name, std::ofstream& csv) {
+    std::cout << "\n[Phase 2A] Custom RISC-V Fused L1 SwiGLU vs Unfused ttnn on " << card_name << "...\n";
+
+    auto grid = dev->compute_with_storage_grid_size();
+    uint32_t total_cores = grid.x * grid.y;
+    MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+
+    std::string k_reader  = std::filesystem::absolute("kernels/fused_swiglu_reader.cpp").string();
+    std::string k_compute = std::filesystem::absolute("kernels/fused_swiglu_compute.cpp").string();
+    std::string k_writer  = std::filesystem::absolute("kernels/fused_swiglu_writer.cpp").string();
+
+    struct ShapeCase { std::string label; uint32_t M; uint32_t N; };
+    std::vector<ShapeCase> cases = {
+        {"Qwen2.5-0.5B_Decode_32x4864",   32,   4864},
+        {"Qwen2.5-3B_Decode_32x11008",    32,  11008},
+        {"Qwen2.5-3B_Prefill_256x11008", 256,  11008},
+        {"Qwen2.5-3B_Batch_1024x11008", 1024,  11008},
+    };
+
+    for (const auto& sc : cases) {
+        size_t nelem = static_cast<size_t>(sc.M) * sc.N;
+        uint32_t num_tiles = (sc.M / 32) * (sc.N / 32);
+
+        std::vector<bfloat16> gate_v(nelem), up_v(nelem);
+        std::vector<float> ref_f32(nelem);
+        for (size_t i = 0; i < nelem; ++i) {
+            float g = 1.6f * std::sin(static_cast<float>(i) * 0.0113f);
+            float u = 0.8f * std::cos(static_cast<float>(i) * 0.0191f);
+            gate_v[i] = bfloat16(g);
+            up_v[i]   = bfloat16(u);
+            float sg = g / (1.0f + std::exp(-g));
+            ref_f32[i] = sg * u;
+        }
+
+        Tensor gate_dev = to_dev_tile(dev, gate_v, ttnn::SimpleShape({1, 1, sc.M, sc.N}), DataType::BFLOAT16, dram_cfg);
+        Tensor up_dev   = to_dev_tile(dev, up_v,   ttnn::SimpleShape({1, 1, sc.M, sc.N}), DataType::BFLOAT16, dram_cfg);
+        Tensor out_dev  = to_dev_tile(dev, std::vector<bfloat16>(nelem, bfloat16(0.0f)),
+                                      ttnn::SimpleShape({1, 1, sc.M, sc.N}), DataType::BFLOAT16, dram_cfg);
+        Synchronize(dev);
+
+        // 1. Baseline: Unfused ttnn::silu(gate) + ttnn::multiply(silu_out, up)
+        {
+            Tensor s0 = ttnn::silu(gate_dev, dram_cfg);
+            Tensor m0 = ttnn::multiply(s0, up_dev, DataType::BFLOAT16, dram_cfg);
+            Synchronize(dev);
+            s0.deallocate(true);
+            m0.deallocate(true);
+        }
+        const int iters = 40;
+        auto t0 = Clock::now();
+        for (int it = 0; it < iters; ++it) {
+            Tensor s = ttnn::silu(gate_dev, dram_cfg);
+            Tensor m = ttnn::multiply(s, up_dev, DataType::BFLOAT16, dram_cfg);
+            s.deallocate(true);
+            m.deallocate(true);
+        }
+        Synchronize(dev);
+        double unfused_us = us_since(t0) / iters;
+
+        // 2. Custom Bare-Metal RISC-V Single-Pass Fused L1 SwiGLU Program
+        Program prog = CreateProgram();
+        auto [num_cores_used, all_cores, core_group_1, core_group_2, ntiles_g1, ntiles_g2] =
+            split_work_to_cores(grid, num_tiles);
+
+        uint32_t tile_bytes = 2048; // BF16 32x32
+        auto make_cb = [&](tt::CBIndex idx, uint32_t n_tiles_cb) {
+            CircularBufferConfig cb = CircularBufferConfig(n_tiles_cb * tile_bytes, {{idx, tt::DataFormat::Float16_b}})
+                                          .set_page_size(idx, tile_bytes);
+            CreateCircularBuffer(prog, all_cores, cb);
+        };
+        make_cb(tt::CBIndex::c_0, 2);  // gate double-buffered
+        make_cb(tt::CBIndex::c_1, 2);  // up double-buffered
+        make_cb(tt::CBIndex::c_2, 2);  // L1-resident SiLU(gate) scratch!
+        make_cb(tt::CBIndex::c_16, 2); // output double-buffered
+
+        auto r_id = CreateKernel(prog, k_reader, all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        auto w_id = CreateKernel(prog, k_writer, all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+        auto c_id = CreateKernel(prog, k_compute, all_cores,
+            ComputeConfig{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
+
+        uint32_t gate_addr = gate_dev.buffer()->address();
+        uint32_t up_addr   = up_dev.buffer()->address();
+        uint32_t out_addr  = out_dev.buffer()->address();
+
+        uint32_t tile_offset = 0;
+        for (uint32_t idx = 0; idx < num_cores_used; ++idx) {
+            CoreCoord c = {idx / grid.y, idx % grid.y};
+            uint32_t nt = core_group_1.contains(c) ? ntiles_g1 : ntiles_g2;
+            SetRuntimeArgs(prog, r_id, c, {gate_addr, up_addr, tile_offset, nt});
+            SetRuntimeArgs(prog, c_id, c, {nt});
+            SetRuntimeArgs(prog, w_id, c, {out_addr, tile_offset, nt});
+            tile_offset += nt;
+        }
+
+        // Warmup & numerical accuracy check (PCC vs FP32 golden)
+        EnqueueProgram(dev->command_queue(), prog, true);
+        auto fused_f32 = read_dev_rows_f32(out_dev, sc.M, sc.N);
+        double pcc = compute_pcc(ref_f32, fused_f32);
+
+        // Timed fused runs
+        auto t1 = Clock::now();
+        for (int it = 0; it < iters; ++it) {
+            EnqueueProgram(dev->command_queue(), prog, false);
+        }
+        Finish(dev->command_queue());
+        double fused_us = us_since(t1) / iters;
+
+        // Effective DRAM traffic: unfused reads 3 tensors + writes 2 = 5x; fused reads 2 + writes 1 = 3x
+        double tensor_bytes = static_cast<double>(nelem) * 2.0;
+        double fused_bw_gbs   = (3.0 * tensor_bytes / 1e9) / (fused_us / 1e6);
+        double unfused_bw_gbs = (5.0 * tensor_bytes / 1e9) / (unfused_us / 1e6);
+        double speedup = unfused_us / fused_us;
+
+        std::cout << "  [" << std::setw(4) << card_name << " | " << std::setw(28) << sc.label
+                  << " | " << std::setw(3) << num_cores_used << "/" << total_cores << "c] "
+                  << "Unfused=" << std::fixed << std::setprecision(1) << std::setw(7) << unfused_us << " us"
+                  << " | FusedL1=" << std::setw(7) << fused_us << " us"
+                  << " | Speedup=" << std::setprecision(2) << speedup << "x"
+                  << " | BW=" << std::setprecision(1) << fused_bw_gbs << " GB/s"
+                  << " | PCC=" << std::setprecision(6) << pcc << "\n";
+
+        csv << card_name << "," << sc.label << "," << sc.M << "," << sc.N << ","
+            << num_cores_used << "," << std::fixed << std::setprecision(2) << unfused_us << ","
+            << fused_us << "," << std::setprecision(3) << speedup << ","
+            << std::setprecision(2) << unfused_bw_gbs << "," << fused_bw_gbs << ","
+            << std::setprecision(6) << pcc << "\n";
+
+        gate_dev.deallocate(true);
+        up_dev.deallocate(true);
+        out_dev.deallocate(true);
+    }
+}
+
+static void run_phase2b_noc_multicast_broadcast(IDevice* dev, const std::string& card_name, std::ofstream& csv) {
+    std::cout << "\n[Phase 2B] Custom 2D-Torus NOC0 Multicast vs All-Core DRAM Unicast on " << card_name << "...\n";
+
+    auto grid = dev->compute_with_storage_grid_size();
+    CoreCoord sender_core{0, 0};
+    CoreRange recv_range({1, 0}, {grid.x - 1, grid.y - 1});
+    CoreRange all_range({0, 0}, {grid.x - 1, grid.y - 1});
+    uint32_t num_dests = (grid.x - 1) * grid.y; // 99 on e150 (12x9), 80 on e75 (11x8)
+    uint32_t all_cores_n = grid.x * grid.y;
+
+    auto p_start = dev->worker_core_from_logical_core(CoreCoord{1, 0});
+    auto p_end   = dev->worker_core_from_logical_core(CoreCoord{grid.x - 1, grid.y - 1});
+
+    std::string k_sender   = std::filesystem::absolute("kernels/mcast_vec_sender.cpp").string();
+    std::string k_receiver = std::filesystem::absolute("kernels/mcast_vec_receiver.cpp").string();
+    std::string k_unicast  = std::filesystem::absolute("kernels/unicast_vec_reader.cpp").string();
+
+    struct VecCase { std::string label; uint32_t D; };
+    std::vector<VecCase> cases = {
+        {"Qwen2.5-0.5B_D896",  896},
+        {"Qwen2.5-3B_D2048",  2048},
+        {"Llama-7B_D4096",    4096},
+    };
+
+    MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+    const uint32_t iters = 200;
+
+    for (const auto& vc : cases) {
+        uint32_t num_tiles = vc.D / 32; // [32, D] decode tile vector
+        uint32_t tile_bytes = 2048;
+        uint32_t vec_bytes = num_tiles * tile_bytes;
+
+        Tensor vec_dev = to_dev_tile(
+            dev, std::vector<bfloat16>(static_cast<size_t>(32) * vc.D, bfloat16(1.0f)),
+            ttnn::SimpleShape({1, 1, 32, vc.D}), DataType::BFLOAT16, dram_cfg);
+        Synchronize(dev);
+        uint32_t dram_addr = vec_dev.buffer()->address();
+
+        // 1. Baseline: Every core independently reads [32, D] from DRAM (unicast fan-in storm)
+        Program prog_uni = CreateProgram();
+        CircularBufferConfig cb_u = CircularBufferConfig(vec_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}})
+                                        .set_page_size(tt::CBIndex::c_0, tile_bytes);
+        CreateCircularBuffer(prog_uni, all_range, cb_u);
+        auto uk = CreateKernel(prog_uni, k_unicast, all_range,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        for (uint32_t x = 0; x < grid.x; ++x)
+            for (uint32_t y = 0; y < grid.y; ++y)
+                SetRuntimeArgs(prog_uni, uk, CoreCoord{x, y}, {dram_addr, num_tiles, iters});
+
+        EnqueueProgram(dev->command_queue(), prog_uni, true); // warmup compile
+        auto t0 = Clock::now();
+        EnqueueProgram(dev->command_queue(), prog_uni, true);
+        double uni_us = us_since(t0) / iters;
+
+        // 2. Custom Hardware 2D-Torus NOC0 Multicast (1 DRAM read -> 99/80 cores simultaneously!)
+        auto build_mcast_prog = [&](uint32_t n_it) -> Program {
+            Program p = CreateProgram();
+            CircularBufferConfig cb_m = CircularBufferConfig(vec_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}})
+                                            .set_page_size(tt::CBIndex::c_0, tile_bytes);
+            CreateCircularBuffer(p, all_range, cb_m);
+            uint32_t sem_id = CreateSemaphore(p, all_range, 0);
+
+            auto sk = CreateKernel(p, k_sender, sender_core,
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+            auto rk = CreateKernel(p, k_receiver, recv_range,
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+
+            SetRuntimeArgs(p, sk, sender_core, {
+                dram_addr, num_tiles,
+                static_cast<uint32_t>(p_start.x), static_cast<uint32_t>(p_start.y),
+                static_cast<uint32_t>(p_end.x), static_cast<uint32_t>(p_end.y),
+                num_dests, sem_id, n_it
+            });
+            for (uint32_t x = 1; x < grid.x; ++x)
+                for (uint32_t y = 0; y < grid.y; ++y)
+                    SetRuntimeArgs(p, rk, CoreCoord{x, y}, {sem_id, n_it});
+            return p;
+        };
+
+        Program prog_mc_warm = build_mcast_prog(2);
+        EnqueueProgram(dev->command_queue(), prog_mc_warm, true); // warmup kernel compile cache
+        Program prog_mc = build_mcast_prog(iters);
+        auto t1 = Clock::now();
+        EnqueueProgram(dev->command_queue(), prog_mc, true);
+        double mcast_us = us_since(t1) / iters;
+
+        double eff_mcast_gbs = (static_cast<double>(vec_bytes) * num_dests / 1e9) / (mcast_us / 1e6);
+        double eff_uni_gbs   = (static_cast<double>(vec_bytes) * all_cores_n / 1e9) / (uni_us / 1e6);
+        double speedup = uni_us / mcast_us;
+
+        std::cout << "  [" << std::setw(4) << card_name << " | " << std::setw(18) << vc.label
+                  << " (" << vec_bytes / 1024 << " KiB)] "
+                  << "Unicast(" << all_cores_n << "c)=" << std::fixed << std::setprecision(1) << std::setw(6) << uni_us << " us"
+                  << " | HW-Mcast(1->" << num_dests << "c)=" << std::setw(6) << mcast_us << " us"
+                  << " | Speedup=" << std::setprecision(2) << speedup << "x"
+                  << " | EffBW=" << std::setprecision(1) << eff_mcast_gbs << " GB/s\n";
+
+        csv << card_name << "," << vc.label << "," << vc.D << "," << (vec_bytes / 1024) << ","
+            << num_dests << "," << std::fixed << std::setprecision(2) << uni_us << ","
+            << mcast_us << "," << std::setprecision(3) << speedup << ","
+            << std::setprecision(1) << eff_uni_gbs << "," << eff_mcast_gbs << "\n";
+
+        vec_dev.deallocate(true);
+    }
+}
+
+int main(int argc, char** argv) {
+    UmdProcessLock lock;
+    std::string out_dir = "data";
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--out" && i + 1 < argc) out_dir = argv[++i];
+    std::filesystem::create_directories(out_dir);
+
+    std::cout << "===========================================================================\n";
+    std::cout << " PHASE 2: Custom Bare-Metal RISC-V Tensix L1 Fused & 2D-NoC Multicast Kernels\n";
+    std::cout << "===========================================================================\n";
+
+    auto devs = tt::tt_metal::detail::CreateDevices({0, 1});
+    IDevice* e150 = devs.at(0);
+    IDevice* e75  = devs.at(1);
+
+    std::ofstream csv2a(out_dir + "/phase2a_fused_swiglu.csv");
+    csv2a << "card,shape_label,M,N,cores_used,unfused_us,fused_l1_us,speedup,unfused_bw_gbs,fused_bw_gbs,pcc_vs_fp32\n";
+    run_phase2a_fused_swiglu(e150, "e150", csv2a);
+    run_phase2a_fused_swiglu(e75,  "e75",  csv2a);
+    csv2a.close();
+
+    std::ofstream csv2b(out_dir + "/phase2b_noc_multicast.csv");
+    csv2b << "card,model_dim,D,vec_kib,mcast_dests,unicast_dram_us,mcast_noc_us,speedup,unicast_eff_gbs,mcast_eff_gbs\n";
+    run_phase2b_noc_multicast_broadcast(e150, "e150", csv2b);
+    run_phase2b_noc_multicast_broadcast(e75,  "e75",  csv2b);
+    csv2b.close();
+
+    tt::tt_metal::detail::CloseDevices(devs);
+    std::cout << "\n=== PHASE 2 COMPLETE ===\n";
+    return 0;
+}

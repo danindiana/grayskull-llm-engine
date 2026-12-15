@@ -1,0 +1,21 @@
+# Compiled binaries & object files
+build/
+bin/
+*.o
+*.so
+*.a
+grayskull_llm
+bench_phase1_decode
+bench_phase2_kernels
+bench_phase3_dual_spec
+bench_phase4_pcie
+
+# Downloaded model weights & caches (too large for git)
+weights/
+*.safetensors
+*.gllm
+*.bin
+__pycache__/
+*.pyc
+.tt_metal_cache/
+generated/

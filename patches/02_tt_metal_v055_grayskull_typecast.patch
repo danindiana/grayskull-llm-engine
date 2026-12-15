@@ -1,0 +1,30 @@
+From: grayskull-llm-engine <danindiana@github.com>
+Subject: [PATCH] ttnn/copy.hpp: Route 2-dtype ttnn::typecast overload on Grayskull to experimental::typecast
+
+In tt-metal v0.55.0, the 1-dtype ttnn::typecast(input, output_dtype) overload
+at copy.hpp:65 delegates Grayskull tensors to ttnn::experimental::typecast,
+whereas the 2-dtype overload at copy.hpp:103 hard-asserts:
+  TT_ASSERT(input_tensor.device()->arch() != tt::ARCH::GRAYSKULL, ...)
+
+This breaks LLM boundary quantization (BF16 <-> BFP8_B / BFP4_B) pipelines
+that call the 2-dtype overload. Routing it cleanly to experimental::typecast
+restores full Grayskull compatibility without affecting Wormhole/Blackhole.
+
+--- a/ttnn/cpp/ttnn/operations/copy.hpp
++++ b/ttnn/cpp/ttnn/operations/copy.hpp
+@@ -100,9 +100,11 @@ struct Typecast {
+         const DataType& tt_output_dtype,
+         const std::optional<MemoryConfig>& memory_config = operation::DEFAULT_OUTPUT_MEMORY_CONFIG,
+         const std::optional<Tensor>& optional_output_tensor = std::nullopt) {
+-        TT_ASSERT(
+-            input_tensor.device()->arch() != tt::ARCH::GRAYSKULL,
+-            "eltwise_typecast is not currently supported on Grayskull");
+         TT_FATAL(
+             tt_input_dtype == input_tensor.get_dtype(), "input dtype and input tensor's dtype provided should match");
++        if (input_tensor.device()->arch() == tt::ARCH::GRAYSKULL) {
++            return ttnn::experimental::typecast(
++                queue_id, input_tensor, tt_output_dtype, memory_config, optional_output_tensor);
++        }
+         if (optional_output_tensor.has_value()) {
+             TT_FATAL(
+                 tt_output_dtype == optional_output_tensor.value().get_dtype(),
