@@ -1,0 +1,9 @@
+=== Qwen3.5-4B (BFP8_8BankSharded) on e150 [3.61498 tok/s, 48 W] ===
+DRAM bandwidth limits LLM token generation because the massive context windows and parameter counts require moving large amounts of data between memory and the GPU, creating a bottleneck that often exceeds the processor's computational speed. Consequently, the system spends a significant portion of
+
+=== Qwen3.5-4B Simulated BF16 DeltaNet State (PCC=0.996151, prefix=0/32) ===
+LLM token generation is bandwidth-limited because the massive memory bandwidth required to fetch and write intermediate activation values and weights often exceeds the throughput of the GPU's memory
+
+=== Qwen3.5-4B (BFP4_8BankSharded) on e150 [3.74486 tok/s, 48 W] ===
+DRAM bandwidth limits LLM token generation because the model must constantly read and write massive amounts of parameter data and intermediate activations to the memory bus during inference. This creates a bottleneck where the speed of the DRAM memory, rather than the compute power
+

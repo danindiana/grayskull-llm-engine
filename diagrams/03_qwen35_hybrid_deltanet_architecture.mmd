@@ -1,0 +1,15 @@
+flowchart TB
+    IN["Token Embed (248,320 vocab, D=2560)"] --> LOOP["32 Layers (3:1 Hybrid Pattern)"]
+    subgraph LIN["24x Gated DeltaNet Layers"]
+        L1["RMSNorm(1+w) + 8-Bank Sharded in_proj_qkv/z/ab (Grayskull)"]
+        L2["Depthwise conv1d(k=4) + SiLU + L2Norm + Delta-Rule S[32,128,128] (AVX2 FP32)"]
+        L3["RMSNormGated(w, silu(z)) + 8-Bank Sharded out_proj + 108c Fused L1 SwiGLU"]
+        L1 --> L2 --> L3
+    end
+    subgraph FULL["8x Full Gated GQA Layers (L3,7,11,15,19,23,27,31)"]
+        F1["RMSNorm(1+w) + 8-Bank Sharded Q+Gate(8192) & KV(2048)"]
+        F2["Zero-Centered QK-Norm(hd=256) + 25% Partial RoPE(64) + GQA * sigmoid(gate)"]
+        F3["8-Bank Sharded o_proj + 108c Fused L1 SwiGLU"]
+        F1 --> F2 --> F3
+    end
+    LOOP --> LIN --> FULL --> LM["Final RMSNorm(1+w) + 8-Chunk 248K LM Head + 108c RISC-V tile_row_argmax"]

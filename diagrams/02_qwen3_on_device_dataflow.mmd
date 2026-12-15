@@ -1,0 +1,9 @@
+flowchart LR
+    X["x [32, D]"] --> LN1["RMSNorm"] --> QKV["8-Bank Sharded QKV"] --> SPLIT["RISC-V qkv_split_to_heads"]
+    SPLIT --> QKN["Qwen3 Per-Head QK-Norm + rotate_half_tile"]
+    QKN --> ROPE["On-Device RoPE + KV Cache Insert"]
+    ROPE --> GQA["HiFi4 Exact GQA (Q@K^T + Softmax + @V)"]
+    GQA --> UNPACK["RISC-V attn_heads_to_hidden"] --> OPROJ["8-Bank Sharded O_proj + Residual"]
+    OPROJ --> LN2["Post-Attn RMSNorm"] --> GU["8-Bank Sharded Gate & Up"]
+    GU --> SWIGLU["108c RISC-V Fused L1 SwiGLU (25.8 us)"] --> DOWN["8-Bank Sharded Down + Residual"]
+    DOWN --> LM["4-Chunk LM Head"] --> ARGMAX["108c RISC-V tile_row_argmax (13.8 KiB)"]

@@ -621,6 +621,146 @@ def plot_05_milestone2():
     plt.close(fig)
 
 
+# ============================================================================
+# PLOT 6: Milestone 3 — Qwen3 (0.6B/4B) & Qwen3.5-4B Hybrid DeltaNet Live Silicon
+# ============================================================================
+def plot_06_milestone3_qwen3_qwen35():
+    df_q3 = pd.read_csv(os.path.join(DATA_DIR, "m3_qwen3_single_card.csv"))
+    df_q3_sp = pd.read_csv(os.path.join(DATA_DIR, "m3_qwen3_dual_speculative.csv"))
+    df_q3_pp = pd.read_csv(os.path.join(DATA_DIR, "m3_qwen3_dual_pipeline.csv"))
+    df_q35 = pd.read_csv(os.path.join(DATA_DIR, "m3_qwen35_hybrid_bench.csv"))
+    df_q35_a = pd.read_csv(os.path.join(DATA_DIR, "m3_qwen35_bf16_vs_fp32_audit.csv"))
+
+    fig, axes = plt.subplots(2, 2, figsize=(17, 10.5), dpi=180)
+    plt.subplots_adjust(hspace=0.38, wspace=0.26)
+
+    # Panel A: Qwen3 (0.6B & 4B) On-Device Decode Throughput + Dual Pipeline
+    ax = axes[0, 0]
+    style_ax(ax)
+    q3_06_e75_8 = df_q3[(df_q3["card"] == "e75") & (df_q3["model"] == "Qwen3-0.6B") & (df_q3["mode"] == "BFP8_8BankSharded")].iloc[0]
+    q3_06_e75_4 = df_q3[(df_q3["card"] == "e75") & (df_q3["model"] == "Qwen3-0.6B") & (df_q3["mode"] == "BFP4_8BankSharded")].iloc[0]
+    q3_06_e150  = df_q3[(df_q3["card"] == "e150") & (df_q3["model"] == "Qwen3-0.6B")].iloc[0]
+    q3_4b_8     = df_q3[(df_q3["model"] == "Qwen3-4B") & (df_q3["mode"] == "BFP8_8BankSharded")].iloc[0]
+    q3_4b_4     = df_q3[(df_q3["model"] == "Qwen3-4B") & (df_q3["mode"] == "BFP4_8BankSharded")].iloc[0]
+    q3_pipe     = df_q3_pp.iloc[0]
+
+    lbls = [
+        f"Qwen3-0.6B\ne75 BFP8\n({q3_06_e75_8['power_w']:.0f} W)",
+        f"Qwen3-0.6B\ne75 BFP4\n({q3_06_e75_4['power_w']:.0f} W)",
+        f"Qwen3-0.6B\ne150 BFP8\n({q3_06_e150['power_w']:.0f} W)",
+        f"Qwen3-4B\ne150 BFP8\n({q3_4b_8['power_w']:.0f} W)",
+        f"Qwen3-4B\ne150 BFP4\n({q3_4b_4['power_w']:.0f} W)",
+        f"Qwen3-4B\nDual 16GB\n({q3_pipe['total_power_w']:.0f} W)",
+    ]
+    vals = [
+        q3_06_e75_8["decode_tps"], q3_06_e75_4["decode_tps"], q3_06_e150["decode_tps"],
+        q3_4b_8["decode_tps"], q3_4b_4["decode_tps"], q3_pipe["decode_tps"],
+    ]
+    cols = [CYAN, CYAN, GREEN, PURPLE, PINK, YELLOW]
+    x = np.arange(len(lbls))
+    ax.bar(x, vals, 0.56, color=cols)
+    for i, v in enumerate(vals):
+        ax.text(i, v + 0.7, f"{v:.2f}\ntok/s", ha="center", va="bottom",
+                fontsize=8.3, color=cols[i], fontweight="bold")
+    ax.set_xticks(x)
+    ax.set_xticklabels(lbls, fontsize=8.0)
+    ax.set_ylabel("On-Device Real Qwen3 Decode (tok/s)")
+    ax.set_ylim(0, max(vals) * 1.28)
+    ax.set_title(f"A. Qwen3 On-Device Decode: {q3_06_e150['decode_tps']:.1f} tok/s (0.6B) & {q3_4b_4['decode_tps']:.2f} tok/s (4B BFP4)")
+
+    # Panel B: Qwen3 Prefill Throughput (Max-Tile Packing: 16 tok/tile 0.6B, 8 tok/tile 4B!)
+    ax = axes[0, 1]
+    style_ax(ax)
+    pre_vals = [
+        q3_06_e75_8["prefill_tps"], q3_06_e75_4["prefill_tps"], q3_06_e150["prefill_tps"],
+        q3_4b_8["prefill_tps"], q3_4b_4["prefill_tps"], q3_pipe["prefill_tps"],
+    ]
+    ax.bar(x, pre_vals, 0.56, color=cols)
+    for i, v in enumerate(pre_vals):
+        ax.text(i, v + 5.0, f"{v:.1f}\ntok/s", ha="center", va="bottom",
+                fontsize=8.3, color=cols[i], fontweight="bold")
+    ax.set_xticks(x)
+    ax.set_xticklabels(lbls, fontsize=8.0)
+    ax.set_ylabel("Prompt Prefill Throughput (tok/s)")
+    ax.set_ylim(0, max(pre_vals) * 1.25)
+    ax.set_title(f"B. Qwen3 Max-Tile Prefill: Up to {q3_06_e150['prefill_tps']:.1f} tok/s (0.6B) & {q3_4b_4['prefill_tps']:.1f} tok/s (4B)")
+
+    # Panel C: Qwen3.5-4B Hybrid DeltaNet Latency Breakdown (Revealing 17.1 tok/s On-Device Ceiling!)
+    ax = axes[1, 0]
+    style_ax(ax)
+    q35_8 = df_q35[df_q35["mode"] == "BFP8_8BankSharded"].iloc[0]
+    q35_4 = df_q35[df_q35["mode"] == "BFP4_8BankSharded"].iloc[0]
+    ondev_ceil_ms = q35_4["proj_ms_per_tok"] + q35_4["lm_head_ms_per_tok"]
+    ondev_ceil_tps = 1000.0 / ondev_ceil_ms
+
+    xc = np.arange(3)
+    clbls = [
+        f"Qwen3.5-4B\nBFP8 Hybrid\n({q35_8['decode_tps']:.2f} tok/s)",
+        f"Qwen3.5-4B\nBFP4 Hybrid\n({q35_4['decode_tps']:.2f} tok/s)",
+        f"Measured e150\nOn-Device Compute\n({ondev_ceil_tps:.1f} tok/s ceil!)",
+    ]
+    p_vals  = [q35_8["proj_ms_per_tok"],      q35_4["proj_ms_per_tok"],      q35_4["proj_ms_per_tok"]]
+    lm_vals = [q35_8["lm_head_ms_per_tok"],   q35_4["lm_head_ms_per_tok"],   q35_4["lm_head_ms_per_tok"]]
+    fa_vals = [q35_8["full_attn_ms_per_tok"], q35_4["full_attn_ms_per_tok"], 0.0]
+    dn_vals = [q35_8["deltanet_ms_per_tok"],  q35_4["deltanet_ms_per_tok"],  0.0]
+
+    b1 = np.array(p_vals)
+    b2 = b1 + np.array(lm_vals)
+    b3 = b2 + np.array(fa_vals)
+    ax.bar(xc, p_vals,  0.50, color=PURPLE, label="Grayskull 8-Bank Projs + 108c Fused SwiGLU (32L)")
+    ax.bar(xc, lm_vals, 0.50, bottom=b1, color=CYAN,   label="Grayskull 248K-Vocab LM Head + 108c ArgMax")
+    ax.bar(xc, fa_vals, 0.50, bottom=b2, color=YELLOW, label="Full Gated GQA PCIe Sync + Host (8L)")
+    ax.bar(xc, dn_vals, 0.50, bottom=b3, color=ORANGE, label="Gated DeltaNet PCIe Sync + FP32 State (24L)")
+
+    totals = [q35_8["ms_per_tok"], q35_4["ms_per_tok"], ondev_ceil_ms]
+    for i, tot in enumerate(totals):
+        col = GREEN if i == 2 else TEXT
+        ax.text(i, tot + 6.0, f"{tot:.1f} ms/tok\n({1000.0/tot:.2f} tok/s)", ha="center", va="bottom",
+                fontsize=8.3, color=col, fontweight="bold")
+    ax.set_xticks(xc)
+    ax.set_xticklabels(clbls, fontsize=8.3)
+    ax.set_ylabel("Latency per Generated Token (ms)")
+    ax.set_ylim(0, max(totals) * 1.48)
+    pcc_audit = df_q35_a.iloc[0]["prefill_hidden_pcc"]
+    ax.set_title(f"C. Qwen3.5-4B Latency ({ondev_ceil_ms:.1f} ms On-Dev = {ondev_ceil_tps:.1f} tok/s Ceil, BF16 PCC={pcc_audit:.4f})", fontsize=10.4)
+    ax.legend(loc="upper right", fontsize=7.6)
+
+    # Panel D: Cross-Generation Grayskull Landscape (Qwen2.5 vs Qwen3 vs Qwen3.5-4B)
+    ax = axes[1, 1]
+    style_ax(ax)
+    solo_q3 = df_q3_sp[df_q3_sp["mode"] == "solo_e150_Qwen3_4B"].iloc[0]
+    sp_q3   = df_q3_sp[df_q3_sp["mode"] != "solo_e150_Qwen3_4B"].sort_values("draft_K").reset_index(drop=True)
+    xd = np.arange(1 + len(sp_q3))
+    dlbls = [f"Solo e150\nQwen3-4B\n({solo_q3['verified_tps']:.2f} tok/s)"] + [
+        f"Spec K={int(r['draft_K'])}\n({r['verified_tps']:.2f} tok/s,\nα={r['accept_rate']*100:.0f}%)"
+        for _, r in sp_q3.iterrows()
+    ]
+    ax.bar(0, solo_q3["total_ms"], 0.48, color=YELLOW, label=f"Solo e150 Qwen3-4B ({int(solo_q3['verified_tokens'])} passes)")
+    ax.bar(xd[1:], sp_q3["draft_ms"], 0.48, color=CYAN, label=f"e75 Draft (Qwen3-0.6B @ {q3_06_e75_8['decode_tps']:.1f} tok/s)")
+    ax.bar(xd[1:], sp_q3["verify_ms"], 0.48, bottom=sp_q3["draft_ms"], color=PURPLE, label="e150 Batched Verify (ExactMatch=YES)")
+    ax.axhline(solo_q3["total_ms"], color=YELLOW, ls="--", lw=1.4)
+    ax.text(0, solo_q3["total_ms"] + 120, f"{solo_q3['total_ms']:.0f} ms\n(1.00×)", ha="center", va="bottom",
+            fontsize=8.2, color=YELLOW, fontweight="bold")
+    for i, r in sp_q3.iterrows():
+        v_cut = solo_q3["verify_ms"] / r["verify_ms"]
+        ax.text(i + 1, r["total_ms"] + 120,
+                f"{r['total_ms']:.0f} ms\nVerify {v_cut:.2f}× less\nExactMatch=YES",
+                ha="center", va="bottom", fontsize=7.6, color=TEXT, fontweight="bold")
+    ax.set_xticks(xd)
+    ax.set_xticklabels(dlbls, fontsize=8.0)
+    ax.set_ylabel("Total Wall Time for 47 Verified 4B Tokens (ms)")
+    ax.set_ylim(0, max(solo_q3["total_ms"], sp_q3["total_ms"].max()) * 1.32)
+    ax.set_title("D. Qwen3 SpecDecode (ExactMatch=YES, 1.66× Verify Cut)", fontsize=10.4)
+    ax.legend(loc="upper left", fontsize=7.6)
+
+    fig.suptitle(
+        f"Milestone 3 (Modern Qwen3 & Qwen3.5-4B on Grayskull): Qwen3-4B {q3_4b_4['decode_tps']:.2f} tok/s • Qwen3-0.6B {q3_06_e150['decode_tps']:.1f} tok/s • Qwen3.5-4B Hybrid DeltaNet Live!",
+        fontsize=13.0, fontweight="bold", y=0.985, color=TEXT,
+    )
+    plt.savefig(os.path.join(PLOT_DIR, "06_milestone3_qwen3_and_qwen35.png"), bbox_inches="tight", facecolor=BG)
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     if os.path.exists(os.path.join(DATA_DIR, "phase1a_bfp4_dram_sharded.csv")):
         plot_01_phase1()
@@ -637,3 +777,6 @@ if __name__ == "__main__":
     if os.path.exists(os.path.join(DATA_DIR, "m2_single_card_speedup.csv")):
         plot_05_milestone2()
         print("Generated plots/05_milestone2_v1_vs_v2_speedup.png")
+    if os.path.exists(os.path.join(DATA_DIR, "m3_qwen3_single_card.csv")) and os.path.exists(os.path.join(DATA_DIR, "m3_qwen35_hybrid_bench.csv")):
+        plot_06_milestone3_qwen3_qwen35()
+        print("Generated plots/06_milestone3_qwen3_and_qwen35.png")

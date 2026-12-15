@@ -1,0 +1,6 @@
+card,model,mode,prompt_tokens,decode_tokens,prefill_ms,prefill_tps,decode_ms,decode_tps,ms_per_tok,power_w
+e75,Qwen3-0.6B,BFP8_8BankSharded,40,37,168.47,237.43,1460.66,25.33,39.48,29.0
+e75,Qwen3-0.6B,BFP4_8BankSharded,40,47,163.97,243.95,1793.83,26.20,38.17,29.0
+e150,Qwen3-0.6B,BFP8_8BankSharded,40,37,141.89,281.92,1227.71,30.14,33.18,46.0
+e150,Qwen3-4B,BFP8_8BankSharded,40,47,557.29,71.78,4532.92,10.37,96.45,49.0
+e150,Qwen3-4B,BFP4_8BankSharded,40,47,511.21,78.25,4093.49,11.48,87.10,49.0

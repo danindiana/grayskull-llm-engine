@@ -1,0 +1,5 @@
+mode,draft_K,verified_tokens,rounds,accept_rate,toks_per_round,draft_ms,verify_ms,total_ms,verified_tps,speedup_vs_solo,exact_match,total_power_w
+solo_e150_Qwen3_4B,0,47,47,1.000,1.00,0.00,4534.83,4534.83,10.36,1.000,1,49.0
+spec_Qwen3_0.6B_to_4B,2,47,28,0.3636,1.68,2200.56,2820.55,5021.15,9.36,0.903,1,80.0
+spec_Qwen3_0.6B_to_4B,3,47,27,0.2658,1.74,3149.28,2775.17,5924.46,7.93,0.765,1,80.0
+spec_Qwen3_0.6B_to_4B,4,47,26,0.2178,1.81,4030.54,2727.97,6758.53,6.95,0.671,1,80.0

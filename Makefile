@@ -33,9 +33,9 @@ LDFLAGS := -stdlib=libc++ -lc++ -lc++abi \
            $(TT_BUILD)/lib/libdevice.so \
            -ldl -lpthread -latomic
 
-TARGETS := bin/bench_phase1_decode bin/bench_phase2_kernels bin/bench_phase3_dual_spec bin/bench_phase4_pcie bin/bench_m2_fast_engine bin/test_adversarial_audit
+TARGETS := bin/bench_phase1_decode bin/bench_phase2_kernels bin/bench_phase3_dual_spec bin/bench_phase4_pcie bin/bench_m2_fast_engine bin/test_adversarial_audit bin/bench_m3_qwen3 bin/bench_m3_qwen35
 
-.PHONY: all clean phase1 phase2 phase3 phase4 milestone2 audit
+.PHONY: all clean phase1 phase2 phase3 phase4 milestone2 audit qwen3 qwen35
 
 all: $(TARGETS)
 
@@ -45,6 +45,8 @@ phase3: bin/bench_phase3_dual_spec
 phase4: bin/bench_phase4_pcie
 milestone2: bin/bench_m2_fast_engine
 audit: bin/test_adversarial_audit
+qwen3: bin/bench_m3_qwen3
+qwen35: bin/bench_m3_qwen35
 
 bin:
 	mkdir -p bin
@@ -57,6 +59,12 @@ bin/bench_m2_fast_engine: src/bench_m2_fast_engine.cpp include/gllm_common.hpp i
 
 bin/test_adversarial_audit: src/test_adversarial_audit.cpp include/gllm_common.hpp include/qwen25_engine.hpp include/qwen25_fast_engine.hpp | bin
 	$(CXX) $(CXXFLAGS) -o $@ src/test_adversarial_audit.cpp $(LDFLAGS)
+
+bin/bench_m3_qwen3: src/bench_m3_qwen3.cpp include/gllm_common.hpp include/qwen25_fast_engine.hpp | bin
+	$(CXX) $(CXXFLAGS) -o $@ src/bench_m3_qwen3.cpp $(LDFLAGS)
+
+bin/bench_m3_qwen35: src/bench_m3_qwen35.cpp include/gllm_common.hpp include/qwen35_engine.hpp | bin
+	$(CXX) $(CXXFLAGS) -o $@ src/bench_m3_qwen35.cpp $(LDFLAGS)
 
 bin/bench_phase1_decode: src/bench_phase1_decode.cpp include/gllm_common.hpp include/qwen25_engine.hpp | bin
 	$(CXX) $(CXXFLAGS) -o $@ src/bench_phase1_decode.cpp $(LDFLAGS)

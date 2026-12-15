@@ -1,0 +1,24 @@
+=== Qwen3-0.6B (BFP8_8BankSharded) on e75 [25.3311 tok/s, 29 W] ===
+DRAM bandwidth limits LLM token generation by limiting the amount of data that can be transferred to the model in a single operation, which directly affects the efficiency and accuracy of the generated tokens.<|im_end|>
+
+=== Qwen3-0.6B (BFP4_8BankSharded) on e75 [26.201 tok/s, 29 W] ===
+DRAM bandwidth limits LLM token generation because it restricts the rate at which data can be transferred between the DRAM and the LLM model, thereby limiting the amount of information that can be processed by the model in a single step.<|im_end|>
+
+=== Qwen3-0.6B (BFP8_8BankSharded) on e150 [30.1374 tok/s, 46 W] ===
+DRAM bandwidth limits LLM token generation by limiting the amount of data that can be transferred to the model in a single operation, which directly affects the efficiency and accuracy of the generated tokens.<|im_end|>
+
+=== Qwen3-4B (BFP8_8BankSharded) on e150 [10.3686 tok/s, 49 W] ===
+DRAM bandwidth limits LLM token generation because high-speed data access is required to efficiently move large amounts of data between memory and the processor, and insufficient bandwidth can cause bottlenecks, slowing down the overall performance. This limits the rate at which
+
+=== Qwen3-4B (BFP4_8BankSharded) on e150 [11.4817 tok/s, 49 W] ===
+DRAM bandwidth limitations restrict the rate at which data can be transferred to and from memory, which can slow down the the processing of large token sequences required for LLM generation, leading to bottlenecks in throughput. This limits how many tokens can
+
+=== Solo e150 Qwen3-4B (10.3642 tok/s) ===
+DRAM bandwidth limits LLM token generation because high-speed data access is required to efficiently move large amounts of data between memory and the processor, and insufficient bandwidth can cause bottlenecks, slowing down the overall performance. This limits the rate at which
+
+=== Qwen3 Dual SpecDecode K=3 (7.93321 tok/s, 0.765441x vs solo 4B, ExactMatch=YES) ===
+DRAM bandwidth limits LLM token generation because high-speed data access is required to efficiently move large amounts of data between memory and the processor, and insufficient bandwidth can cause bottlenecks, slowing down the overall performance. This limits the rate at which
+
+=== Qwen3-4B Dual Pipeline (9.53663 tok/s, ho=0.738267 ms) ===
+DRAM bandwidth limits LLM token generation because high-speed data access is required to efficiently move large amounts of data between the CPU and memory, and insufficient bandwidth can cause bottlenecks, slowing down the overall performance. This limits how quickly tokens can
+

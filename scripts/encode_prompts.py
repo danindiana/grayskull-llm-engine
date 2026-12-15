@@ -73,17 +73,27 @@ def encode_qwen25(tokenizer_json_path: str, text: str):
     return ids
 
 if __name__ == "__main__":
-    tok_path = "weights/qwen2.5-0.5b/tokenizer.json"
-    prompt = (
+    os.makedirs("data", exist_ok=True)
+    prompt_base = (
         "<|im_start|>system\n"
         "You are a concise computer architecture expert.<|im_end|>\n"
         "<|im_start|>user\n"
         "Explain in two sentences why DRAM bandwidth limits LLM token generation.<|im_end|>\n"
         "<|im_start|>assistant\n"
     )
-    ids = encode_qwen25(tok_path, prompt)
-    os.makedirs("data", exist_ok=True)
-    with open("data/prompt_ids.txt", "w") as f:
-        f.write(" ".join(str(i) for i in ids) + "\n")
-    print(f"Encoded {len(ids)} tokens -> data/prompt_ids.txt")
-    print("IDs:", ids)
+    # Non-thinking direct-answer chat template for Qwen3 / Qwen3.5 hybrid thinking models
+    prompt_nothink = prompt_base + "<think>\n\n</think>\n\n"
+
+    targets = [
+        ("weights/qwen2.5-0.5b/tokenizer.json", prompt_base,    "data/prompt_ids.txt"),
+        ("weights/qwen3-4b/tokenizer.json",     prompt_nothink, "data/prompt_ids_qwen3.txt"),
+        ("weights/qwen3.5-4b/tokenizer.json",   prompt_nothink, "data/prompt_ids_qwen35.txt"),
+    ]
+    for tok_path, text, out_file in targets:
+        if not os.path.exists(tok_path):
+            continue
+        ids = encode_qwen25(tok_path, text)
+        with open(out_file, "w") as f:
+            f.write(" ".join(str(i) for i in ids) + "\n")
+        print(f"Encoded {len(ids)} tokens -> {out_file}")
+        print("  IDs:", ids)

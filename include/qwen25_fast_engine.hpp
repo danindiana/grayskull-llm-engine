@@ -20,8 +20,10 @@ namespace gllm {
 struct FastLayerWeights {
     Tensor in_ln;      // ROW_MAJOR {1, 1, D/32, 32}
     Tensor w_qkv;      // TILE {1, 1, D, qkv_dim} (DRAM Interleaved or 8-bank WIDTH_SHARDED)
-    Tensor b_qkv_tile; // TILE {1, 1, 32, qkv_dim} (broadcast across all 32 rows for FPU add!)
-    Tensor w_o;        // TILE {1, 1, D, D}
+    std::optional<Tensor> b_qkv_tile; // TILE {1, 1, 32, qkv_dim} (Qwen2.5 only; nullopt for Qwen3!)
+    std::optional<Tensor> q_norm;     // ROW_MAJOR {1, 1, hd/32, 32} (Qwen3 per-head RMSNorm!)
+    std::optional<Tensor> k_norm;     // ROW_MAJOR {1, 1, hd/32, 32} (Qwen3 per-head RMSNorm!)
+    Tensor w_o;        // TILE {1, 1, q_dim, D} (q_dim == n_q * hd; != D in Qwen3!)
     Tensor post_ln;    // ROW_MAJOR {1, 1, D/32, 32}
     Tensor w_gate;     // TILE {1, 1, D, FFN}
     Tensor w_up;       // TILE {1, 1, D, FFN}
@@ -69,6 +71,7 @@ public:
     uint32_t layer_end = 0;
     uint32_t max_seq = 256;
     bool has_lm_head = false;
+    bool has_qk_norm = false;
     bool use_dram_sharded = false;
     bool use_fused_swiglu = true;
     DataType weight_dt = DataType::BFLOAT8_B;
@@ -102,6 +105,9 @@ public:
 
     Program prog_bcast_k0_;
     KernelHandle kh_bcast_k0_{};
+
+    Program prog_rot_half_;
+    KernelHandle kh_rot_half_{};
 
     Program prog_attn_unpack_;
     KernelHandle kh_attn_unpack_{};
@@ -230,6 +236,7 @@ public:
         uint32_t n_q = cfg.num_attention_heads;
         uint32_t n_kv = cfg.num_key_value_heads;
         uint32_t hd = cfg.head_dim;
+        uint32_t q_dim = n_q * hd;
         uint32_t gqa = n_q / n_kv;
         uint32_t hd_tiles = hd / 32;
         uint32_t q_grp_in_tiles = (gqa + 2) * hd_tiles;
@@ -249,8 +256,8 @@ public:
 
         s_mask = to_dev_tile(dev, std::vector<float>(static_cast<size_t>(n_kv) * 32 * max_seq, 0.0f),
                              ttnn::SimpleShape({1, n_kv, 32, max_seq}), DataType::BFLOAT16);
-        s_attn_hid = to_dev_tile(dev, std::vector<float>(32 * D, 0.0f),
-                                 ttnn::SimpleShape({1, 1, 32, D}), DataType::BFLOAT16);
+        s_attn_hid = to_dev_tile(dev, std::vector<float>(32 * q_dim, 0.0f),
+                                 ttnn::SimpleShape({1, 1, 32, q_dim}), DataType::BFLOAT16);
         s_ffn_mid  = to_dev_tile(dev, std::vector<float>(32 * FFN, 0.0f),
                                  ttnn::SimpleShape({1, 1, 32, FFN}), DataType::BFLOAT16);
 
@@ -304,6 +311,16 @@ public:
         kh_bcast_k0_ = CreateKernel(
             prog_bcast_k0_, std::filesystem::absolute("kernels/bcast_row0_tile.cpp").string(), kv_crs,
             DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+
+        // 2c. prog_rot_half_ (n_kv parallel cores: post-QK-Norm BF16 rotate_half for Qwen3!)
+        if (has_qk_norm) {
+            prog_rot_half_ = CreateProgram();
+            add_cb(prog_rot_half_, kv_crs, tt::CBIndex::c_0, hd_tiles);
+            add_cb(prog_rot_half_, kv_crs, tt::CBIndex::c_1, hd_tiles);
+            kh_rot_half_ = CreateKernel(
+                prog_rot_half_, std::filesystem::absolute("kernels/rotate_half_tile.cpp").string(), kv_crs,
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        }
 
         // 3. prog_attn_unpack_ (n_q=14/16 head-parallel cores -> [1, 1, 32, D])
         prog_attn_unpack_ = CreateProgram();
@@ -395,6 +412,7 @@ public:
         uint32_t q_dim = cfg.num_attention_heads * cfg.head_dim;
         uint32_t kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         uint32_t qkv_dim = q_dim + 2 * kv_dim;
+        has_qk_norm = arch.tensors.count("model.layers." + std::to_string(l_start) + ".self_attn.q_norm.weight") > 0;
 
         if (l_start == 0 || load_lm_head) {
             const uint16_t* emb_ptr = arch.bf16_ptr("model.embed_tokens.weight");
@@ -422,22 +440,28 @@ public:
             }
             lw.w_qkv = upload_linear_weight(qkv_t, D, qkv_dim, weight_dt, use_dram_sharded);
 
-            // Broadcast b_qkv across all 32 rows -> [1, 1, 32, qkv_dim] BF16 TILE for 100% on-device FPU add!
-            const uint16_t* bq = arch.bf16_ptr(pfx + "self_attn.q_proj.bias");
-            const uint16_t* bk = arch.bf16_ptr(pfx + "self_attn.k_proj.bias");
-            const uint16_t* bv = arch.bf16_ptr(pfx + "self_attn.v_proj.bias");
-            std::vector<float> b32(static_cast<size_t>(32) * qkv_dim);
-            for (uint32_t r = 0; r < 32; ++r) {
-                float* row = b32.data() + static_cast<size_t>(r) * qkv_dim;
-                for (uint32_t c = 0; c < q_dim; ++c)  row[c] = bf16_to_f32(bq[c]);
-                for (uint32_t c = 0; c < kv_dim; ++c) row[q_dim + c] = bf16_to_f32(bk[c]);
-                for (uint32_t c = 0; c < kv_dim; ++c) row[q_dim + kv_dim + c] = bf16_to_f32(bv[c]);
+            // Broadcast b_qkv across all 32 rows -> [1, 1, 32, qkv_dim] BF16 TILE (Qwen2.5 only; skipped for Qwen3!)
+            if (arch.tensors.count(pfx + "self_attn.q_proj.bias") > 0) {
+                const uint16_t* bq = arch.bf16_ptr(pfx + "self_attn.q_proj.bias");
+                const uint16_t* bk = arch.bf16_ptr(pfx + "self_attn.k_proj.bias");
+                const uint16_t* bv = arch.bf16_ptr(pfx + "self_attn.v_proj.bias");
+                std::vector<float> b32(static_cast<size_t>(32) * qkv_dim);
+                for (uint32_t r = 0; r < 32; ++r) {
+                    float* row = b32.data() + static_cast<size_t>(r) * qkv_dim;
+                    for (uint32_t c = 0; c < q_dim; ++c)  row[c] = bf16_to_f32(bq[c]);
+                    for (uint32_t c = 0; c < kv_dim; ++c) row[q_dim + c] = bf16_to_f32(bk[c]);
+                    for (uint32_t c = 0; c < kv_dim; ++c) row[q_dim + kv_dim + c] = bf16_to_f32(bv[c]);
+                }
+                lw.b_qkv_tile = to_dev_tile(dev, b32, ttnn::SimpleShape({1, 1, 32, qkv_dim}), DataType::BFLOAT16);
             }
-            lw.b_qkv_tile = to_dev_tile(dev, b32, ttnn::SimpleShape({1, 1, 32, qkv_dim}), DataType::BFLOAT16);
+            if (has_qk_norm) {
+                lw.q_norm = to_dev_rm_norm(dev, arch.bf16_ptr(pfx + "self_attn.q_norm.weight"), cfg.head_dim);
+                lw.k_norm = to_dev_rm_norm(dev, arch.bf16_ptr(pfx + "self_attn.k_norm.weight"), cfg.head_dim);
+            }
 
             lw.w_o = upload_linear_weight(
-                transpose_bf16_to_f32(arch.bf16_ptr(pfx + "self_attn.o_proj.weight"), D, D),
-                D, D, weight_dt, use_dram_sharded);
+                transpose_bf16_to_f32(arch.bf16_ptr(pfx + "self_attn.o_proj.weight"), D, q_dim),
+                q_dim, D, weight_dt, use_dram_sharded);
             lw.w_gate = upload_linear_weight(
                 transpose_bf16_to_f32(arch.bf16_ptr(pfx + "mlp.gate_proj.weight"), FFN, D),
                 D, FFN, weight_dt, use_dram_sharded);
@@ -540,25 +564,29 @@ public:
         uint32_t D = cfg.hidden_size;
         uint32_t FFN = cfg.intermediate_size;
         uint32_t hd = cfg.head_dim;
-        uint32_t qkv_dim = n_q * hd + 2 * n_kv * hd;
+        uint32_t q_dim = n_q * hd;
+        uint32_t qkv_dim = q_dim + 2 * n_kv * hd;
         auto ccfg = gs_compute_cfg(fidelity);
+        auto exact_ccfg = ttnn::GrayskullComputeKernelConfig{.math_fidelity = MathFidelity::HiFi4, .math_approx_mode = false};
         MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
 
         // Keep temporary buffers read by non-blocking custom RISC-V EnqueueProgram alive
         // until Synchronize(dev) so the host DRAM allocator can NEVER alias them prematurely!
         std::vector<Tensor> deferred_free;
-        deferred_free.reserve(layers.size() * 6);
+        deferred_free.reserve(layers.size() * 8);
 
         for (size_t i = 0; i < layers.size(); ++i) {
             const auto& lw = layers[i];
-            // 1. Pre-Attention RMSNorm + Fused QKV Linear + On-Device QKV Bias
+            // 1. Pre-Attention RMSNorm + Fused QKV Linear (+ optional Qwen2.5 On-Device QKV Bias)
             Tensor h1 = ttnn::rms_norm(x, cfg.rms_norm_eps, lw.in_ln, std::nullopt, std::nullopt, dram_cfg, std::nullopt, ccfg);
             Tensor qkv_lin = run_linear(h1, lw.w_qkv, D, qkv_dim, weight_dt);
             h1.deallocate(true);
-            Tensor qkv = ttnn::add(qkv_lin, lw.b_qkv_tile, DataType::BFLOAT16, dram_cfg);
-            qkv_lin.deallocate(true);
+            Tensor qkv = lw.b_qkv_tile.has_value()
+                ? ttnn::add(qkv_lin, *lw.b_qkv_tile, DataType::BFLOAT16, dram_cfg)
+                : std::move(qkv_lin);
+            if (lw.b_qkv_tile.has_value()) qkv_lin.deallocate(true);
 
-            // 2. Multi-Core Custom RISC-V QKV Split + Grouped Head Pack + BF16 Rotate-Half (n_kv cores!)
+            // 2. Multi-Core Custom RISC-V QKV Split + Grouped Head Pack (+ BF16 Rotate-Half when no QK-Norm)
             uint32_t qkv_a = qkv.buffer()->address();
             for (uint32_t kvh = 0; kvh < n_kv; ++kvh) {
                 SetRuntimeArgs(prog_qkv_split_, kh_qkv_split_, kv_cores_[kvh], {
@@ -572,33 +600,62 @@ public:
             EnqueueProgram(dev->command_queue(), prog_qkv_split_, false);
             deferred_free.push_back(std::move(qkv));
 
-            // 3. On-Device Exact Qwen2.5 RoPE (with 1/sqrt(hd) fused into Q!)
-            Tensor q_c = ttnn::multiply(*s_q_heads, *s_cos_q, DataType::BFLOAT16, dram_cfg);
-            Tensor q_s = ttnn::multiply(*s_q_rot,   *s_sin_q, DataType::BFLOAT16, dram_cfg);
-            Tensor q_rope = ttnn::add(q_c, q_s, DataType::BFLOAT16, dram_cfg);
-            q_c.deallocate(true); q_s.deallocate(true);
-
-            Tensor k_c = ttnn::multiply(*s_k_toks, *s_cos_k, DataType::BFLOAT16, dram_cfg);
-            Tensor k_s = ttnn::multiply(*s_k_rot,  *s_sin_k, DataType::BFLOAT16, dram_cfg);
-            Tensor k_rope = ttnn::add(k_c, k_s, DataType::BFLOAT16, dram_cfg);
-            k_c.deallocate(true); k_s.deallocate(true);
-
-            // 3b. Exact Key-Zero-Centering: K_centered = K_rope - K_0
-            //     Mathematically invariant under softmax: softmax(Q.(K_t - K_0)) == softmax(Q.K_t),
-            //     eliminating Qwen2.5's ~384 BF16 ULP=2.0 attention quantization distortion!
-            if (start_pos == 0) {
-                uint32_t kr_in_a = k_rope.buffer()->address();
-                uint32_t k0_a    = kv.k0_dev[i].buffer()->address();
+            // 3. Optional Qwen3 On-Device Per-Head QK-RMSNorm + Exact Qwen2.5/Qwen3 RoPE (with 1/sqrt(hd) fused into Q!)
+            Tensor q_rope, k_rope;
+            if (has_qk_norm) {
+                Tensor qn = ttnn::rms_norm(*s_q_heads, cfg.rms_norm_eps, *lw.q_norm, std::nullopt, std::nullopt, dram_cfg, std::nullopt, exact_ccfg);
+                Tensor kn = ttnn::rms_norm(*s_k_toks,  cfg.rms_norm_eps, *lw.k_norm, std::nullopt, std::nullopt, dram_cfg, std::nullopt, exact_ccfg);
+                uint32_t qn_a = qn.buffer()->address();
+                uint32_t kn_a = kn.buffer()->address();
+                uint32_t qr_a = s_q_rot->buffer()->address();
+                uint32_t kr_a = s_k_rot->buffer()->address();
                 for (uint32_t kvh = 0; kvh < n_kv; ++kvh) {
-                    SetRuntimeArgs(prog_bcast_k0_, kh_bcast_k0_, kv_cores_[kvh], {kr_in_a, k0_a, kvh, hd});
+                    SetRuntimeArgs(prog_rot_half_, kh_rot_half_, kv_cores_[kvh], {qn_a, qr_a, kn_a, kr_a, kvh, hd});
                 }
-                EnqueueProgram(dev->command_queue(), prog_bcast_k0_, false);
+                EnqueueProgram(dev->command_queue(), prog_rot_half_, false);
+                Tensor q_c = ttnn::multiply(qn,       *s_cos_q, DataType::BFLOAT16, dram_cfg);
+                Tensor q_s = ttnn::multiply(*s_q_rot, *s_sin_q, DataType::BFLOAT16, dram_cfg);
+                q_rope = ttnn::add(q_c, q_s, DataType::BFLOAT16, dram_cfg);
+                q_c.deallocate(true); q_s.deallocate(true);
+
+                Tensor k_c = ttnn::multiply(kn,       *s_cos_k, DataType::BFLOAT16, dram_cfg);
+                Tensor k_s = ttnn::multiply(*s_k_rot, *s_sin_k, DataType::BFLOAT16, dram_cfg);
+                k_rope = ttnn::add(k_c, k_s, DataType::BFLOAT16, dram_cfg);
+                k_c.deallocate(true); k_s.deallocate(true);
+                deferred_free.push_back(std::move(qn));
+                deferred_free.push_back(std::move(kn));
+            } else {
+                Tensor q_c = ttnn::multiply(*s_q_heads, *s_cos_q, DataType::BFLOAT16, dram_cfg);
+                Tensor q_s = ttnn::multiply(*s_q_rot,   *s_sin_q, DataType::BFLOAT16, dram_cfg);
+                q_rope = ttnn::add(q_c, q_s, DataType::BFLOAT16, dram_cfg);
+                q_c.deallocate(true); q_s.deallocate(true);
+
+                Tensor k_c = ttnn::multiply(*s_k_toks, *s_cos_k, DataType::BFLOAT16, dram_cfg);
+                Tensor k_s = ttnn::multiply(*s_k_rot,  *s_sin_k, DataType::BFLOAT16, dram_cfg);
+                k_rope = ttnn::add(k_c, k_s, DataType::BFLOAT16, dram_cfg);
+                k_c.deallocate(true); k_s.deallocate(true);
             }
-            Tensor k_centered = ttnn::subtract(k_rope, kv.k0_dev[i], DataType::BFLOAT16, dram_cfg);
-            deferred_free.push_back(std::move(k_rope));
+
+            // 3b. Exact Key-Zero-Centering (for Qwen2.5 bias models): K_centered = K_rope - K_0
+            //     Mathematically invariant under softmax, eliminating Qwen2.5's ~384 BF16 ULP=2.0 distortion!
+            Tensor k_for_cache;
+            if (lw.b_qkv_tile.has_value()) {
+                if (start_pos == 0) {
+                    uint32_t kr_in_a = k_rope.buffer()->address();
+                    uint32_t k0_a    = kv.k0_dev[i].buffer()->address();
+                    for (uint32_t kvh = 0; kvh < n_kv; ++kvh) {
+                        SetRuntimeArgs(prog_bcast_k0_, kh_bcast_k0_, kv_cores_[kvh], {kr_in_a, k0_a, kvh, hd});
+                    }
+                    EnqueueProgram(dev->command_queue(), prog_bcast_k0_, false);
+                }
+                k_for_cache = ttnn::subtract(k_rope, kv.k0_dev[i], DataType::BFLOAT16, dram_cfg);
+                deferred_free.push_back(std::move(k_rope));
+            } else {
+                k_for_cache = std::move(k_rope);
+            }
 
             // 4. Multi-Core Custom RISC-V Multi-Token In-Place KV-Cache Insert (n_kv cores!)
-            uint32_t kr_a = k_centered.buffer()->address();
+            uint32_t kr_a = k_for_cache.buffer()->address();
             uint32_t vt_a = s_v_toks->buffer()->address();
             uint32_t kc_a = kv.k_dev[i].buffer()->address();
             uint32_t vc_a = kv.v_dev[i].buffer()->address();
@@ -608,21 +665,20 @@ public:
                 });
             }
             EnqueueProgram(dev->command_queue(), prog_kv_insert_, false);
-            deferred_free.push_back(std::move(k_centered));
+            deferred_free.push_back(std::move(k_for_cache));
 
-            // 5. 100% On-Device GQA Attention: Q_rope @ K_centered^T + mask -> softmax -> @ V_cache
-            //    Use exact HiFi4 + non-approx SFPU exp() for tiny 16-tile attention (zero latency cost, max PCC!)
-            auto attn_ccfg = ttnn::GrayskullComputeKernelConfig{.math_fidelity = MathFidelity::HiFi4, .math_approx_mode = false};
-            Tensor scores_raw = ttnn::matmul(q_rope, kv.k_dev[i], false, true, dram_cfg, DataType::BFLOAT16, std::nullopt, std::nullopt, attn_ccfg);
+            // 5. 100% On-Device GQA Attention: Q_rope @ K_cache^T + mask -> softmax -> @ V_cache
+            //    Use exact HiFi4 + non-approx SFPU exp() for tiny GQA attention (zero latency cost, max PCC!)
+            Tensor scores_raw = ttnn::matmul(q_rope, kv.k_dev[i], false, true, dram_cfg, DataType::BFLOAT16, std::nullopt, std::nullopt, exact_ccfg);
             q_rope.deallocate(true);
             Tensor scores = ttnn::add(scores_raw, *s_mask, DataType::BFLOAT16, dram_cfg);
             scores_raw.deallocate(true);
-            Tensor probs = ttnn::softmax(scores, -1, dram_cfg, attn_ccfg, true);
+            Tensor probs = ttnn::softmax(scores, -1, dram_cfg, exact_ccfg, true);
             scores.deallocate(true);
-            Tensor attn_g = ttnn::matmul(probs, kv.v_dev[i], false, false, dram_cfg, DataType::BFLOAT16, std::nullopt, std::nullopt, attn_ccfg);
+            Tensor attn_g = ttnn::matmul(probs, kv.v_dev[i], false, false, dram_cfg, DataType::BFLOAT16, std::nullopt, std::nullopt, exact_ccfg);
             probs.deallocate(true);
 
-            // 6. Head-Parallel Custom RISC-V Grouped Attention Output -> Hidden (14/16 cores!)
+            // 6. Head-Parallel Custom RISC-V Grouped Attention Output -> Hidden (n_q cores!)
             uint32_t ag_a = attn_g.buffer()->address();
             uint32_t ah_a = s_attn_hid->buffer()->address();
             for (uint32_t qh = 0; qh < n_q; ++qh) {
@@ -633,8 +689,8 @@ public:
             EnqueueProgram(dev->command_queue(), prog_attn_unpack_, false);
             deferred_free.push_back(std::move(attn_g));
 
-            // 7. O_proj + Residual
-            Tensor o_out = run_linear(*s_attn_hid, lw.w_o, D, D, weight_dt);
+            // 7. O_proj (q_dim -> D) + Residual
+            Tensor o_out = run_linear(*s_attn_hid, lw.w_o, q_dim, D, weight_dt);
             Tensor x_mid = ttnn::add(x, o_out, DataType::BFLOAT16, dram_cfg);
             x.deallocate(true);
             o_out.deallocate(true);
@@ -748,15 +804,17 @@ public:
         return ids;
     }
 
-    // Prefill arbitrary prompt length in 4-token on-device chunks!
+    // Prefill arbitrary prompt length in max-tile on-device chunks (4 for Qwen2.5, 8 for Qwen3-4B, 16 for Qwen3-0.6B!)
     int32_t prefill_prompt(const std::vector<int32_t>& prompt_ids, DeviceKVCache& kv) {
         if (prompt_ids.empty()) {
             throw std::runtime_error("prefill_prompt: prompt_ids cannot be empty");
         }
         kv.reset();
+        uint32_t gqa = cfg.num_attention_heads / cfg.num_key_value_heads;
+        size_t chunk_sz = std::min<size_t>(16, 32 / gqa);
         int32_t last_pred = 0;
-        for (size_t pos = 0; pos < prompt_ids.size(); pos += 4) {
-            size_t len = std::min<size_t>(4, prompt_ids.size() - pos);
+        for (size_t pos = 0; pos < prompt_ids.size(); pos += chunk_sz) {
+            size_t len = std::min<size_t>(chunk_sz, prompt_ids.size() - pos);
             std::vector<int32_t> chunk(prompt_ids.begin() + pos, prompt_ids.begin() + pos + len);
             auto preds = forward_tokens_chunk(chunk, static_cast<uint32_t>(pos), kv);
             last_pred = preds.back();

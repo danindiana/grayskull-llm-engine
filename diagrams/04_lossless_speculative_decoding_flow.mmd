@@ -1,0 +1,13 @@
+sequenceDiagram
+    participant E75 as Grayskull e75 (Draft: 0.5B / 0.6B)
+    participant Host as Host C++20 Coordinator
+    participant E150 as Grayskull e150 (Verifier: 3B / 4B)
+    Note over E75,E150: Parallel Prompt Prefill on Both Cards
+    loop Until EOS or Target Length
+        E75->>Host: Draft K tokens (d1..dK) + fused bonus KV sync
+        Host->>E150: Send [last_verified, d1..dK] (16 bytes!)
+        Note over E150: ONE 32-row GQA Tile Pass (same weight DRAM BW as S=1!)
+        E150->>Host: Batched ArgMax predictions [v0..vK] (13.8 KiB)
+        Host->>Host: Exact Greedy Match -> emit 1..K+1 bit-exact tokens
+        Host->>E150: kv_v.truncate(v_pos)
+    end

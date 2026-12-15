@@ -1,0 +1,3 @@
+card,model,mode,prompt_tokens,decode_tokens,prefill_ms,prefill_tps,decode_ms,decode_tps,ms_per_tok,proj_ms_per_tok,deltanet_ms_per_tok,full_attn_ms_per_tok,lm_head_ms_per_tok,power_w
+e150,Qwen3.5-4B,BFP8_8BankSharded,40,47,980.40,40.80,13001.45,3.61,276.63,47.27,165.34,46.82,16.94,48.0
+e150,Qwen3.5-4B,BFP4_8BankSharded,40,47,927.72,43.12,12550.53,3.74,267.03,41.72,162.85,45.30,16.91,48.0

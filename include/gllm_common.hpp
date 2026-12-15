@@ -201,6 +201,7 @@ inline std::vector<bfloat16> transpose_bf16(const uint16_t* src, uint32_t rows, 
 // Memory-Mapped .gllm Weight Archive Loader (Zero-Copy Header + BF16 Payloads)
 // ============================================================================
 struct Qwen25Config {
+    std::string model_type = "qwen2";
     uint32_t hidden_size = 0;
     uint32_t intermediate_size = 0;
     uint32_t num_hidden_layers = 0;
@@ -210,13 +211,23 @@ struct Qwen25Config {
     uint32_t vocab_size = 0;
     float rms_norm_eps = 1e-6f;
     float rope_theta = 1000000.0f;
+    float partial_rotary_factor = 1.0f;
+    bool attention_bias = true;
+    bool attn_output_gate = false;
     bool tie_word_embeddings = true;
     int32_t bos_token_id = 151643;
     int32_t eos_token_id = 151645;
+    std::vector<std::string> layer_types;
+    uint32_t linear_conv_kernel_dim = 4;
+    uint32_t linear_key_head_dim = 128;
+    uint32_t linear_num_key_heads = 16;
+    uint32_t linear_value_head_dim = 128;
+    uint32_t linear_num_value_heads = 32;
 };
 
 struct TensorEntry {
     std::vector<uint32_t> shape;
+    std::string dtype = "BF16";
     uint64_t offset = 0;
     uint64_t nbytes = 0;
 };
@@ -245,21 +256,34 @@ public:
         std::string jstr(reinterpret_cast<const char*>(p + 16), mlen);
         auto j = nlohmann::json::parse(jstr);
         auto& jc = j["config"];
+        cfg.model_type          = jc.value("model_type", std::string("qwen2"));
         cfg.hidden_size         = jc["hidden_size"];
         cfg.intermediate_size   = jc["intermediate_size"];
         cfg.num_hidden_layers   = jc["num_hidden_layers"];
         cfg.num_attention_heads = jc["num_attention_heads"];
         cfg.num_key_value_heads = jc["num_key_value_heads"];
-        cfg.head_dim            = cfg.hidden_size / cfg.num_attention_heads;
+        cfg.head_dim            = jc.value("head_dim", cfg.hidden_size / cfg.num_attention_heads);
         cfg.vocab_size          = jc["vocab_size"];
         cfg.rms_norm_eps        = jc.value("rms_norm_eps", 1e-6f);
         cfg.rope_theta          = jc.value("rope_theta", 1000000.0f);
+        cfg.partial_rotary_factor = jc.value("partial_rotary_factor", 1.0f);
+        cfg.attention_bias      = jc.value("attention_bias", cfg.model_type == "qwen2");
+        cfg.attn_output_gate    = jc.value("attn_output_gate", false);
         cfg.tie_word_embeddings = jc.value("tie_word_embeddings", true);
         cfg.bos_token_id        = jc.value("bos_token_id", 151643);
         cfg.eos_token_id        = jc.value("eos_token_id", 151645);
+        if (jc.contains("layer_types") && jc["layer_types"].is_array()) {
+            for (auto& lt : jc["layer_types"]) cfg.layer_types.push_back(lt.get<std::string>());
+        }
+        cfg.linear_conv_kernel_dim  = jc.value("linear_conv_kernel_dim", 4u);
+        cfg.linear_key_head_dim     = jc.value("linear_key_head_dim", 128u);
+        cfg.linear_num_key_heads    = jc.value("linear_num_key_heads", 16u);
+        cfg.linear_value_head_dim   = jc.value("linear_value_head_dim", 128u);
+        cfg.linear_num_value_heads  = jc.value("linear_num_value_heads", 32u);
         for (auto& [name, info] : j["tensors"].items()) {
             TensorEntry e;
             for (auto& d : info["shape"]) e.shape.push_back(d.get<uint32_t>());
+            e.dtype  = info.value("dtype", std::string("BF16"));
             e.offset = info["offset"].get<uint64_t>();
             e.nbytes = info["nbytes"].get<uint64_t>();
             tensors[name] = std::move(e);
@@ -276,6 +300,22 @@ public:
         auto it = tensors.find(name);
         if (it == tensors.end()) throw std::runtime_error("Missing tensor: " + name);
         return reinterpret_cast<const uint16_t*>(payload_base_ + it->second.offset);
+    }
+
+    std::vector<float> load_f32_vec(const std::string& name) const {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) throw std::runtime_error("Missing tensor: " + name);
+        const auto& e = it->second;
+        if (e.dtype == "F32") {
+            size_t n = e.nbytes / 4;
+            const float* src = reinterpret_cast<const float*>(payload_base_ + e.offset);
+            return std::vector<float>(src, src + n);
+        }
+        size_t n = e.nbytes / 2;
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(payload_base_ + e.offset);
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = bf16_to_f32(src[i]);
+        return out;
     }
 
     const TensorEntry& entry(const std::string& name) const {
@@ -425,9 +465,9 @@ inline Tensor to_dev_dram_width_sharded(
 }
 
 // Grayskull rms_norm weight MUST be compact ROW_MAJOR {1, 1, D/32, 32}
-inline Tensor to_dev_rm_norm(IDevice* dev, const uint16_t* gamma_bf16, uint32_t D) {
+inline Tensor to_dev_rm_norm(IDevice* dev, const uint16_t* gamma_bf16, uint32_t D, float add_offset = 0.0f) {
     std::vector<bfloat16> v(D);
-    for (uint32_t i = 0; i < D; ++i) v[i] = bfloat16(bf16_to_f32(gamma_bf16[i]));
+    for (uint32_t i = 0; i < D; ++i) v[i] = bfloat16(bf16_to_f32(gamma_bf16[i]) + add_offset);
     Tensor t = Tensor::from_vector(
         v, TensorSpec(ttnn::SimpleShape({1, 1, D / 32, 32}),
                       TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), ttnn::DRAM_MEMORY_CONFIG)));

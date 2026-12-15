@@ -1,0 +1,16 @@
+flowchart TB
+    subgraph Host["Host: spinoza (Ryzen 7 7700, 64 GB DDR5, TT-KMD 1.33, tt-metal v0.55.0)"]
+        GLLM["Zero-Copy mmap .gllm Loader\nQwen2.5 / Qwen3 / Qwen3.5-4B"]
+        RT["C++20 Runtime + AVX2 FP32 DeltaNet State\nUmdProcessLock + Program Cache"]
+        TOK["Byte-Level BPE Decoder\n151,936 & 248,320 Vocab"]
+    end
+    subgraph E75["Device 1: Grayskull e75 (88c @ 1000 MHz, 8 GB LPDDR4, Gen3 x4)"]
+        E75_CORE["8-Bank Sharded DRAM + 88c Fused SwiGLU + ArgMax\nMode A: Pipeline Stage 1 (L0..14) | Mode B: Draft (0.5B / 0.6B)"]
+    end
+    subgraph E150["Device 0: Grayskull e150 (108c @ 1202 MHz, 8 GB LPDDR4, Gen4 x16)"]
+        E150_CORE["8-Bank Sharded BFP8/BFP4 + 108c Fused SwiGLU + ArgMax\nMode A: Pipeline Stage 2 (L15..35) | Mode B: Verifier (3B / 4B) | Qwen3.5-4B"]
+    end
+    GLLM --> E75_CORE
+    GLLM --> E150_CORE
+    E75_CORE -- "Optimal PCIe e75->e150 (BFP8 95.6 us / Draft IDs)" --> E150_CORE
+    E150_CORE --> TOK

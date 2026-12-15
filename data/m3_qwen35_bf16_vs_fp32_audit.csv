@@ -1,0 +1,2 @@
+mode,prompt_tokens,prefill_hidden_pcc,top1_match,matched_prefix,exact_agree,total_tokens
+BFP8_8BankSharded,40,0.996151,0,0,0,32

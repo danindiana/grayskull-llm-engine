@@ -36,6 +36,38 @@ MODELS = {
             "model-00002-of-00002.safetensors",
         ],
     },
+    "qwen3-0.6b": {
+        "repo": "Qwen/Qwen3-0.6B",
+        "files": [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "model.safetensors",
+        ],
+    },
+    "qwen3-4b": {
+        "repo": "Qwen/Qwen3-4B",
+        "files": [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "model.safetensors.index.json",
+            "model-00001-of-00003.safetensors",
+            "model-00002-of-00003.safetensors",
+            "model-00003-of-00003.safetensors",
+        ],
+    },
+    "qwen3.5-4b": {
+        "repo": "Qwen/Qwen3.5-4B",
+        "files": [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "model.safetensors.index.json",
+            "model.safetensors-00001-of-00002.safetensors",
+            "model.safetensors-00002-of-00002.safetensors",
+        ],
+    },
 }
 
 
@@ -97,10 +129,12 @@ def export_gllm(model_dir: str, out_path: str):
         print(f"  [cached gllm] {out_path} ({os.path.getsize(out_path) / 1e6:.1f} MB)")
         return
     with open(os.path.join(model_dir, "config.json")) as f:
-        cfg = json.load(f)
+        raw_cfg = json.load(f)
+    cfg = raw_cfg.get("text_config", raw_cfg)
+    model_type = cfg.get("model_type", raw_cfg.get("model_type", "qwen2"))
     idx = load_safetensors_index(model_dir)
-    # Deterministic order
-    names = sorted(idx.keys())
+    # Deterministic order; skip vision encoder tensors for text-only .gllm packs
+    names = sorted(k for k in idx.keys() if not k.startswith("model.visual."))
     tensor_meta = {}
     cur_off = 0
     for name in names:
@@ -108,30 +142,45 @@ def export_gllm(model_dir: str, out_path: str):
         # Align each tensor to 64 bytes
         pad = (64 - (cur_off % 64)) % 64
         cur_off += pad
-        # Ensure BF16 output (2 bytes per elem)
         nelem = int(np.prod(shape))
-        out_bytes = nelem * 2
+        # Preserve native F32 for tiny SSM/DeltaNet parameters (A_log, dt_bias); BF16 for all weights
+        keep_f32 = (dtype == "F32") and (name.endswith(".A_log") or name.endswith(".dt_bias"))
+        out_dtype = "F32" if keep_f32 else "BF16"
+        out_bytes = nelem * (4 if keep_f32 else 2)
         tensor_meta[name] = {
             "shape": shape,
-            "dtype": "BF16",
+            "dtype": out_dtype,
             "offset": cur_off,
             "nbytes": out_bytes,
         }
         cur_off += out_bytes
 
+    rope_params = cfg.get("rope_parameters", {}) or {}
+    head_dim = cfg.get("head_dim", cfg["hidden_size"] // cfg["num_attention_heads"])
     meta = {
         "config": {
+            "model_type": model_type,
             "hidden_size": cfg["hidden_size"],
             "intermediate_size": cfg["intermediate_size"],
             "num_hidden_layers": cfg["num_hidden_layers"],
             "num_attention_heads": cfg["num_attention_heads"],
             "num_key_value_heads": cfg["num_key_value_heads"],
+            "head_dim": head_dim,
             "vocab_size": cfg["vocab_size"],
             "rms_norm_eps": cfg.get("rms_norm_eps", 1e-6),
-            "rope_theta": cfg.get("rope_theta", 1000000.0),
-            "tie_word_embeddings": cfg.get("tie_word_embeddings", True),
+            "rope_theta": rope_params.get("rope_theta", cfg.get("rope_theta", 1000000.0)),
+            "partial_rotary_factor": rope_params.get("partial_rotary_factor", 1.0),
+            "attention_bias": cfg.get("attention_bias", model_type == "qwen2"),
+            "attn_output_gate": cfg.get("attn_output_gate", False),
+            "tie_word_embeddings": cfg.get("tie_word_embeddings", raw_cfg.get("tie_word_embeddings", True)),
             "bos_token_id": cfg.get("bos_token_id", 151643),
             "eos_token_id": cfg.get("eos_token_id", 151645),
+            "layer_types": cfg.get("layer_types", []),
+            "linear_conv_kernel_dim": cfg.get("linear_conv_kernel_dim", 4),
+            "linear_key_head_dim": cfg.get("linear_key_head_dim", 128),
+            "linear_num_key_heads": cfg.get("linear_num_key_heads", 16),
+            "linear_value_head_dim": cfg.get("linear_value_head_dim", 128),
+            "linear_num_value_heads": cfg.get("linear_num_value_heads", 32),
         },
         "tensors": tensor_meta,
     }
@@ -166,10 +215,14 @@ def export_gllm(model_dir: str, out_path: str):
                 out.write(raw)
                 written += len(raw)
             elif dtype == "F32":
-                arr = np.frombuffer(raw, dtype=np.uint32)
-                bf16 = (arr >> 16).astype(np.uint16).tobytes()
-                out.write(bf16)
-                written += len(bf16)
+                if tensor_meta[name]["dtype"] == "F32":
+                    out.write(raw)
+                    written += len(raw)
+                else:
+                    arr = np.frombuffer(raw, dtype=np.uint32)
+                    bf16 = (arr >> 16).astype(np.uint16).tobytes()
+                    out.write(bf16)
+                    written += len(bf16)
             elif dtype == "F16":
                 arr = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
                 bf16 = (arr.view(np.uint32) >> 16).astype(np.uint16).tobytes()
