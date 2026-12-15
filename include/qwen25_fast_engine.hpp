@@ -34,8 +34,9 @@ struct DeviceKVCache {
     uint32_t n_kv = 0;
     uint32_t hd = 0;
     uint32_t cur_len = 0;
-    std::vector<Tensor> k_dev; // each [1, n_kv, max_seq, hd] BF16 TILE in DRAM
-    std::vector<Tensor> v_dev; // each [1, n_kv, max_seq, hd] BF16 TILE in DRAM
+    std::vector<Tensor> k_dev;  // each [1, n_kv, max_seq, hd] BF16 TILE in DRAM (zero-centered by K_0!)
+    std::vector<Tensor> v_dev;  // each [1, n_kv, max_seq, hd] BF16 TILE in DRAM
+    std::vector<Tensor> k0_dev; // each [1, n_kv, 32, hd] BF16 TILE broadcast K_0 anchor (cancels ~384 Qwen2.5 DC offset!)
 
     void init(IDevice* dev, uint32_t n_layers, uint32_t max_s, uint32_t n_kv_h, uint32_t head_d) {
         num_layers = n_layers;
@@ -45,10 +46,13 @@ struct DeviceKVCache {
         cur_len = 0;
         k_dev.clear();
         v_dev.clear();
+        k0_dev.clear();
         std::vector<float> zeros(static_cast<size_t>(n_kv) * max_seq * hd, 0.0f);
+        std::vector<float> zeros_k0(static_cast<size_t>(n_kv) * 32 * hd, 0.0f);
         for (uint32_t l = 0; l < n_layers; ++l) {
             k_dev.push_back(to_dev_tile(dev, zeros, ttnn::SimpleShape({1, n_kv, max_seq, hd}), DataType::BFLOAT16));
             v_dev.push_back(to_dev_tile(dev, zeros, ttnn::SimpleShape({1, n_kv, max_seq, hd}), DataType::BFLOAT16));
+            k0_dev.push_back(to_dev_tile(dev, zeros_k0, ttnn::SimpleShape({1, n_kv, 32, hd}), DataType::BFLOAT16));
         }
         Synchronize(dev);
     }
@@ -95,6 +99,9 @@ public:
 
     Program prog_kv_insert_;
     KernelHandle kh_kv_insert_{};
+
+    Program prog_bcast_k0_;
+    KernelHandle kh_bcast_k0_{};
 
     Program prog_attn_unpack_;
     KernelHandle kh_attn_unpack_{};
@@ -288,6 +295,14 @@ public:
         add_cb(prog_kv_insert_, kv_crs, tt::CBIndex::c_3, 1);
         kh_kv_insert_ = CreateKernel(
             prog_kv_insert_, std::filesystem::absolute("kernels/kv_cache_insert.cpp").string(), kv_crs,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+
+        // 2b. prog_bcast_k0_ (n_kv parallel cores: broadcast K_rope row 0 -> k0_dev for exact Key-Zero-Centering)
+        prog_bcast_k0_ = CreateProgram();
+        add_cb(prog_bcast_k0_, kv_crs, tt::CBIndex::c_0, hd_tiles);
+        add_cb(prog_bcast_k0_, kv_crs, tt::CBIndex::c_1, hd_tiles);
+        kh_bcast_k0_ = CreateKernel(
+            prog_bcast_k0_, std::filesystem::absolute("kernels/bcast_row0_tile.cpp").string(), kv_crs,
             DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
 
         // 3. prog_attn_unpack_ (n_q=14/16 head-parallel cores -> [1, 1, 32, D])
@@ -509,16 +524,30 @@ public:
         DeviceKVCache& kv,
         DataType final_out_dt = DataType::BFLOAT16) {
 
+        uint32_t n_q = cfg.num_attention_heads;
+        uint32_t n_kv = cfg.num_key_value_heads;
+        uint32_t gqa = n_q / n_kv;
+        if (S == 0 || S * gqa > 32) {
+            throw std::runtime_error("Qwen25FastEngine: invalid chunk size S=" + std::to_string(S) +
+                                     " (must satisfy 1 <= S * gqa <= 32)");
+        }
+        if (start_pos + S > max_seq || start_pos + S > kv.max_seq) {
+            throw std::runtime_error("Qwen25FastEngine: sequence length exceeds KV cache max_seq");
+        }
+
         update_step_rope_and_mask(start_pos, S);
 
         uint32_t D = cfg.hidden_size;
         uint32_t FFN = cfg.intermediate_size;
-        uint32_t n_q = cfg.num_attention_heads;
-        uint32_t n_kv = cfg.num_key_value_heads;
         uint32_t hd = cfg.head_dim;
         uint32_t qkv_dim = n_q * hd + 2 * n_kv * hd;
         auto ccfg = gs_compute_cfg(fidelity);
         MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+
+        // Keep temporary buffers read by non-blocking custom RISC-V EnqueueProgram alive
+        // until Synchronize(dev) so the host DRAM allocator can NEVER alias them prematurely!
+        std::vector<Tensor> deferred_free;
+        deferred_free.reserve(layers.size() * 6);
 
         for (size_t i = 0; i < layers.size(); ++i) {
             const auto& lw = layers[i];
@@ -541,7 +570,7 @@ public:
                 });
             }
             EnqueueProgram(dev->command_queue(), prog_qkv_split_, false);
-            qkv.deallocate(true);
+            deferred_free.push_back(std::move(qkv));
 
             // 3. On-Device Exact Qwen2.5 RoPE (with 1/sqrt(hd) fused into Q!)
             Tensor q_c = ttnn::multiply(*s_q_heads, *s_cos_q, DataType::BFLOAT16, dram_cfg);
@@ -554,8 +583,22 @@ public:
             Tensor k_rope = ttnn::add(k_c, k_s, DataType::BFLOAT16, dram_cfg);
             k_c.deallocate(true); k_s.deallocate(true);
 
+            // 3b. Exact Key-Zero-Centering: K_centered = K_rope - K_0
+            //     Mathematically invariant under softmax: softmax(Q.(K_t - K_0)) == softmax(Q.K_t),
+            //     eliminating Qwen2.5's ~384 BF16 ULP=2.0 attention quantization distortion!
+            if (start_pos == 0) {
+                uint32_t kr_in_a = k_rope.buffer()->address();
+                uint32_t k0_a    = kv.k0_dev[i].buffer()->address();
+                for (uint32_t kvh = 0; kvh < n_kv; ++kvh) {
+                    SetRuntimeArgs(prog_bcast_k0_, kh_bcast_k0_, kv_cores_[kvh], {kr_in_a, k0_a, kvh, hd});
+                }
+                EnqueueProgram(dev->command_queue(), prog_bcast_k0_, false);
+            }
+            Tensor k_centered = ttnn::subtract(k_rope, kv.k0_dev[i], DataType::BFLOAT16, dram_cfg);
+            deferred_free.push_back(std::move(k_rope));
+
             // 4. Multi-Core Custom RISC-V Multi-Token In-Place KV-Cache Insert (n_kv cores!)
-            uint32_t kr_a = k_rope.buffer()->address();
+            uint32_t kr_a = k_centered.buffer()->address();
             uint32_t vt_a = s_v_toks->buffer()->address();
             uint32_t kc_a = kv.k_dev[i].buffer()->address();
             uint32_t vc_a = kv.v_dev[i].buffer()->address();
@@ -565,16 +608,18 @@ public:
                 });
             }
             EnqueueProgram(dev->command_queue(), prog_kv_insert_, false);
-            k_rope.deallocate(true);
+            deferred_free.push_back(std::move(k_centered));
 
-            // 5. 100% On-Device GQA Attention: Q_rope @ K_cache^T + mask -> softmax -> @ V_cache
-            Tensor scores_raw = ttnn::matmul(q_rope, kv.k_dev[i], false, true, dram_cfg, DataType::BFLOAT16, std::nullopt, std::nullopt, ccfg);
+            // 5. 100% On-Device GQA Attention: Q_rope @ K_centered^T + mask -> softmax -> @ V_cache
+            //    Use exact HiFi4 + non-approx SFPU exp() for tiny 16-tile attention (zero latency cost, max PCC!)
+            auto attn_ccfg = ttnn::GrayskullComputeKernelConfig{.math_fidelity = MathFidelity::HiFi4, .math_approx_mode = false};
+            Tensor scores_raw = ttnn::matmul(q_rope, kv.k_dev[i], false, true, dram_cfg, DataType::BFLOAT16, std::nullopt, std::nullopt, attn_ccfg);
             q_rope.deallocate(true);
             Tensor scores = ttnn::add(scores_raw, *s_mask, DataType::BFLOAT16, dram_cfg);
             scores_raw.deallocate(true);
-            Tensor probs = ttnn::softmax(scores, -1, dram_cfg, ccfg, true);
+            Tensor probs = ttnn::softmax(scores, -1, dram_cfg, attn_ccfg, true);
             scores.deallocate(true);
-            Tensor attn_g = ttnn::matmul(probs, kv.v_dev[i], false, false, dram_cfg, DataType::BFLOAT16, std::nullopt, std::nullopt, ccfg);
+            Tensor attn_g = ttnn::matmul(probs, kv.v_dev[i], false, false, dram_cfg, DataType::BFLOAT16, std::nullopt, std::nullopt, attn_ccfg);
             probs.deallocate(true);
 
             // 6. Head-Parallel Custom RISC-V Grouped Attention Output -> Hidden (14/16 cores!)
@@ -586,7 +631,7 @@ public:
                 });
             }
             EnqueueProgram(dev->command_queue(), prog_attn_unpack_, false);
-            attn_g.deallocate(true);
+            deferred_free.push_back(std::move(attn_g));
 
             // 7. O_proj + Residual
             Tensor o_out = run_linear(*s_attn_hid, lw.w_o, D, D, weight_dt);
@@ -610,8 +655,8 @@ public:
                     SetRuntimeArgs(prog_swiglu_, kh_sw_w_, sw_cores_[ci], {m_addr, sw_tile_off_[ci], sw_tile_cnt_[ci]});
                 }
                 EnqueueProgram(dev->command_queue(), prog_swiglu_, false);
-                gate.deallocate(true);
-                up.deallocate(true);
+                deferred_free.push_back(std::move(gate));
+                deferred_free.push_back(std::move(up));
                 ffn_out = run_linear(*s_ffn_mid, lw.w_down, FFN, D, weight_dt);
             } else {
                 Tensor ga = ttnn::silu(gate, dram_cfg);
@@ -627,6 +672,9 @@ public:
             x_mid.deallocate(true);
             ffn_out.deallocate(true);
         }
+        Synchronize(dev);
+        for (auto& t : deferred_free) t.deallocate(true);
+        deferred_free.clear();
         kv.cur_len = std::max(kv.cur_len, start_pos + S);
         return x;
     }
@@ -634,6 +682,9 @@ public:
     // Ultra-Fast On-Device LM Head + Custom RISC-V Direct-TILE Row ArgMax!
     // Reads ONLY ~13.8 KiB (e150) / 11.2 KiB (e75) per chunk instead of 9.72 MB!
     std::vector<int32_t> lm_head_argmax_fast(const Tensor& x_last, uint32_t S) {
+        if (S == 0 || S > 16) {
+            throw std::runtime_error("lm_head_argmax_fast: S must be in [1, 16] (Faces 0 & 1)");
+        }
         auto ccfg = gs_compute_cfg(fidelity);
         MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
 
@@ -673,6 +724,9 @@ public:
 
     Tensor embed_to_dev_tile(const std::vector<int32_t>& token_ids) const {
         uint32_t S = static_cast<uint32_t>(token_ids.size());
+        if (S == 0 || S > 32) {
+            throw std::runtime_error("embed_to_dev_tile: token_ids.size() must be in [1, 32]");
+        }
         uint32_t D = cfg.hidden_size;
         std::vector<bfloat16> out(static_cast<size_t>(32) * D, bfloat16(0.0f));
         for (uint32_t s = 0; s < S; ++s) {
@@ -696,6 +750,9 @@ public:
 
     // Prefill arbitrary prompt length in 4-token on-device chunks!
     int32_t prefill_prompt(const std::vector<int32_t>& prompt_ids, DeviceKVCache& kv) {
+        if (prompt_ids.empty()) {
+            throw std::runtime_error("prefill_prompt: prompt_ids cannot be empty");
+        }
         kv.reset();
         int32_t last_pred = 0;
         for (size_t pos = 0; pos < prompt_ids.size(); pos += 4) {

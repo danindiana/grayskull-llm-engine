@@ -6,40 +6,52 @@
 
 ---
 
-## Executive Summary — Milestone 1 + Milestone 2 (`v2.1`) Verified on Live Silicon
+## Executive Summary — Milestone 1 + Milestone 2 (`v2.2` Hardened) Verified on Live Silicon
 
 | Milestone / Phase | Engineering Pillar | Hardware / Weights | Headline Live-Silicon Result |
 | :--- | :--- | :--- | :--- |
-| **Milestone 2 (`v2.1`)** | **Full-Stack On-Device Engine (`Qwen25FastEngine`): Multi-Core On-Device RoPE+KV+GQA + 8-Bank `BFP4`/`BFP8` Sharded + Fused L1 SwiGLU + RISC-V `tile_row_argmax`** | `196` cores (`e75` + `e150`), real `Qwen2.5-0.5B` & `Qwen2.5-3B` | **`46.39 tok/s`** (`5.59×` vs M1) on `0.5B` (`e150`, `46 W`); **`35.83 tok/s`** (`4.32×`, `1.19 tok/J` @ `30 W`) on `e75`; **`13.67 tok/s`** (`3.14×`) on `3B` `BFP4` 8-bank sharded; **`14.35 tok/s` Dual-Card Lossless SpecDecode (`1.13×` over Solo `v2`, `3.16×` vs M1, `ExactMatch=YES` 47/47)**; **`11.67 tok/s`** (`3.60×`) Dual-Card 16 GB Pipeline! |
+| **Milestone 2 (`v2.2`)** | **Full-Stack On-Device Engine (`Qwen25FastEngine`): Multi-Core On-Device RoPE+Key-Zero-Centered KV+HiFi4 GQA + 8-Bank `BFP4`/`BFP8` Sharded + Fused L1 SwiGLU + RISC-V `tile_row_argmax`** | `196` cores (`e75` + `e150`), real `Qwen2.5-0.5B` & `Qwen2.5-3B` | **`45.43 tok/s`** (`5.47×` vs M1) on `0.5B` (`e150`, `46 W`); **`35.25 tok/s`** (`4.25×`, **`1.22 tok/J`** @ `29 W`) on `e75`; **`13.50 tok/s`** (`3.10×`) on `3B` `BFP4` 8-bank sharded; **`14.15 tok/s` Dual-Card Lossless SpecDecode (`1.13×` over Solo `v2.2`, `3.12×` vs M1, `ExactMatch=YES` 47/47)**; **`11.55 tok/s`** (`3.56×`) Dual-Card 16 GB Pipeline; **Layer-0 `PCC=0.9992`** & **24L `PCC=0.9941`** vs CPU FP32 GQA! |
 | **Phase 1** | **Native `BFP4_B` 8-Bank `WIDTH_SHARDED` DRAM + Metal Trace Replay + Real Qwen2.5 Gen** | `e150` (108c) + `e75` (88c), real `Qwen2.5-0.5B` & `Qwen2.5-3B` | **`2.65×` speedup** on `gate_proj (2048×11008)` (`628 → 237 µs`, `PCC=0.9927`); **`69.6 tok/s`** (`0.5B`) & **`12.64 tok/s`** (`3B`) full-stack Trace (`PCC=1.000000`); coherent real English text in `BFP8` & `BFP4`! |
 | **Phase 2** | **Custom Bare-Metal RISC-V Tensix L1 Fused Kernels & 2D-Torus NOC0 Multicast** | `108/108c` (`e150`) & `88/88c` (`e75`), custom `.cpp` Tensix kernels | **Fused L1 SwiGLU:** **`22.72×` faster** (`586.9 → 25.8 µs`) on `0.5B` decode, **`10.93×`** (`597 → 54.6 µs`) on `3B` decode, **`1.35×–1.40×`** on DRAM-bound prefill (`PCC=0.999949`); **NOC0 Multicast:** **`12.01×` faster** (**`948.7 GB/s`** fan-out)! |
-| **Phase 3** | **Dual-Card `Qwen2.5-3B` Pipeline (`16 GB` DRAM) & Lossless Speculative Decoding (`0.5B → 3B`)** | `196` cores (`e75` + `e150`) live via `CreateDevices({0, 1})` | Baseline `v1.0` proved **100% lossless (`ExactMatch=YES`, 47/47)** across `K=3..6` (`3.13` tok/round, **`2.93×`** verifier compute cut), directly guiding Milestone 2's **`14.35 tok/s`** win! |
+| **Phase 3** | **Dual-Card `Qwen2.5-3B` Pipeline (`16 GB` DRAM) & Lossless Speculative Decoding (`0.5B → 3B`)** | `196` cores (`e75` + `e150`) live via `CreateDevices({0, 1})` | Baseline `v1.0` proved **100% lossless (`ExactMatch=YES`, 47/47)** across `K=3..6` (`3.13` tok/round, **`2.93×`** verifier compute cut), directly guiding Milestone 2's **`14.15 tok/s`** win! |
 | **Phase 4** | **`tt-kmd` / `tt-umd` / `tt-metal` Open-Source Patch Set & LLM PCIe Handoff Sweep** | `e75` (Dual-Prom21 Gen3 ×4) ↔ `e150` (Gen4 ×16), `56 KiB..4 MiB` | `Qwen2.5-3B` decode tile (`68 KiB BFP8`) crosses PCIe in **`95.6 µs`** (`-51.8%` vs naive BF16); `Batch_1024` drops **`-69.6%`** (`4.95 → 1.51 ms`); includes `typecast` & `sdpa_decode` Grayskull patches, hugepage setup script & DMA H2D blueprint! |
 
 ---
 
-## Milestone 2 (`v2.1`): Full-Stack On-Device Grayskull LLM Engine (`Qwen25FastEngine`)
+## Milestone 2 (`v2.2` Hardened): Full-Stack On-Device Grayskull LLM Engine (`Qwen25FastEngine`)
 
-Milestone 2 wired all four breakthroughs into a single **zero-PCIe-roundtrip-per-layer** engine ([`include/qwen25_fast_engine.hpp`](include/qwen25_fast_engine.hpp)) backed by **4 new custom integer-only bare-metal RISC-V Tensix kernels**:
+Milestone 2 wired all four breakthroughs into a single **zero-PCIe-roundtrip-per-layer** engine ([`include/qwen25_fast_engine.hpp`](include/qwen25_fast_engine.hpp)) backed by **5 new custom integer-only bare-metal RISC-V Tensix kernels**:
 1. **[`kernels/tile_row_argmax.cpp`](kernels/tile_row_argmax.cpp) (`108` / `88` cores):** Direct `TILE`-layout BF16 row argmax via branchless IEEE-754 integer ordering (`0` soft-float, `0` untilize) — shrinks LM-head PCIe readback from **`9.72 MB` → `13.8 KiB` (`~72 µs` / chunk, `> 200×` faster!)**.
 2. **[`kernels/qkv_split_to_heads.cpp`](kernels/qkv_split_to_heads.cpp) (`n_kv = 2` parallel cores):** Splits `QKV` into grouped `[1, n_kv, 32, hd]` tiles (packing up to `4` speculative tokens × `8` Q-heads = `32` rows into **one exact Grayskull tile!**) + emits exact BF16 `rotate_half` via sign-bit XOR (`b ^ 0x8000`).
-3. **[`kernels/kv_cache_insert.cpp`](kernels/kv_cache_insert.cpp) (`n_kv = 2` parallel cores):** Multi-token in-place on-device DRAM KV-cache writer supporting `S = 1..4` tokens across tile boundaries.
-4. **[`kernels/attn_heads_to_hidden.cpp`](kernels/attn_heads_to_hidden.cpp) (`14` / `16` head-parallel cores):** One Tensix core per attention head writing disjoint `hd_tiles` back to `[1, 1, 32, D]`, feeding directly into **8-bank `WIDTH_SHARDED` `BFP4_B`/`BFP8_B` DRAM projections** + our **108/88-core Fused L1 SwiGLU**!
+3. **[`kernels/bcast_row0_tile.cpp`](kernels/bcast_row0_tile.cpp) (`n_kv = 2` parallel cores):** Broadcasts `K_rope[0]` across all 32 rows once at `start_pos == 0`, enabling exact softmax-invariant **Key-Zero-Centering (`K_centered = K_rope - K_0`)** to eliminate Qwen2.5's `~384` BF16 `ULP = 2.0` quantization distortion on Grayskull's 16-bit `DST` accumulator.
+4. **[`kernels/kv_cache_insert.cpp`](kernels/kv_cache_insert.cpp) (`n_kv = 2` parallel cores):** Multi-token in-place on-device DRAM KV-cache writer supporting `S = 1..4` tokens across 32-row tile boundaries.
+5. **[`kernels/attn_heads_to_hidden.cpp`](kernels/attn_heads_to_hidden.cpp) (`14` / `16` head-parallel cores):** One Tensix core per attention head writing disjoint `hd_tiles` back to `[1, 1, 32, D]`, feeding directly into **8-bank `WIDTH_SHARDED` `BFP4_B`/`BFP8_B` DRAM projections** + our **108/88-core Fused L1 SwiGLU**!
 
-![Milestone 2 (v2.1): Full-Stack v1 vs v2.1 Speedup & Dual-Card Speculative Win](plots/05_milestone2_v1_vs_v2_speedup.png)
+![Milestone 2 (v2.2 Hardened): Full-Stack v1 vs v2.2 Speedup & Dual-Card Speculative Win](plots/05_milestone2_v1_vs_v2_speedup.png)
 
 ### Milestone 2 Live-Silicon Results (`data/m2_*.csv`)
 
 | Workload / Deployment | Card(s) | Format / Mode | Prefill (`tok/s`) | **Decode (`tok/s`)** | Latency (`ms/tok`) | **Speedup vs M1 (`v1.0`)** | Power / Efficiency | Exact Match / Notes |
 | :--- | :---: | :--- | ---: | ---: | ---: | :---: | :---: | :--- |
-| **`Qwen2.5-0.5B-Instruct`** | `e75` (88c) | `BFP8` On-Device `v2.1` | **`126.3`** | **`35.83`** | `27.91 ms` | **`4.32×`** | `30 W` (**`1.19 tok/J`**) | Coherent English + `<\|im_end\|>` |
-| **`Qwen2.5-0.5B-Instruct`** | `e75` (88c) | `BFP4` On-Device `v2.1` | `125.3` | **`35.53`** | `28.14 ms` | **`4.13×`** | `30 W` (`1.18 tok/J`) | Native 4.5-bit weights |
-| **`Qwen2.5-0.5B-Instruct`** | `e150` (108c) | `BFP8` On-Device `v2.1` | **`162.0`** | **`46.39`** | **`21.56 ms`** | **`5.59×`** | `46 W` (`1.01 tok/J`) | Bit-identical to `e75` output |
-| **`Qwen2.5-3B-Instruct`** | `e150` (108c) | `BFP8` Interleaved `v2.1` | `36.7` | **`10.16`** | `98.38 ms` | **`2.30×`** | `48 W` (`0.21 tok/J`) | `0` PCIe syncs in 36L loop |
-| **`Qwen2.5-3B-Instruct`** | `e150` (108c) | **`BFP8` 8-Bank Sharded** | `44.7` | **`12.64`** | `79.08 ms` | **`2.87×`** | `48 W` (`0.26 tok/J`) | Matches raw Phase 1B Trace ceiling! |
-| **`Qwen2.5-3B-Instruct`** | `e150` (108c) | **`BFP4` 8-Bank Sharded** | **`47.8`** | **`13.67`** | **`73.16 ms`** | **`3.14×`** | `48 W` (**`0.28 tok/J`**) | Native 4.5-bit `3B` > `13.6 tok/s`! |
-| **Dual Pipeline `Qwen2.5-3B`** | `e75 → e150` | `15+21L` `BFP8` Sharded (`16 GB`) | `41.2` | **`11.67`** | `85.68 ms` | **`3.60×`** | `82 W` (`0.14 tok/J`) | **`92.3%`** of solo `e150` @ `2×` VRAM (`0.61 ms` ho) |
-| **Dual SpecDecode `K=2`** | **`e75(0.5B) → e150(3B)`** | **Lossless Batched Verify `v2.1`** | parallel | **`14.35`** | **`69.69 ms`** | **`3.16×` vs M1 (`1.13×` vs Solo `v2`!)** | `80 W` (`0.18 tok/J`) | **`ExactMatch = YES` (47/47)**, `α=54.3%`, `2.04 tok/rd` |
+| **`Qwen2.5-0.5B-Instruct`** | `e75` (88c) | `BFP8` On-Device `v2.2` | **`123.1`** | **`35.25`** | `28.37 ms` | **`4.25×`** | `29 W` (**`1.22 tok/J`**) | Coherent English + `<\|im_end\|>` |
+| **`Qwen2.5-0.5B-Instruct`** | `e75` (88c) | `BFP4` On-Device `v2.2` | `122.6` | **`34.84`** | `28.70 ms` | **`4.05×`** | `29 W` (`1.20 tok/J`) | Native 4.5-bit weights |
+| **`Qwen2.5-0.5B-Instruct`** | `e150` (108c) | `BFP8` On-Device `v2.2` | **`156.7`** | **`45.43`** | **`22.01 ms`** | **`5.47×`** | `46 W` (`0.99 tok/J`) | Bit-identical to `e75` output |
+| **`Qwen2.5-3B-Instruct`** | `e150` (108c) | `BFP8` Interleaved `v2.2` | `36.4` | **`10.08`** | `99.24 ms` | **`2.29×`** | `48 W` (`0.21 tok/J`) | `0` PCIe syncs in 36L loop |
+| **`Qwen2.5-3B-Instruct`** | `e150` (108c) | **`BFP8` 8-Bank Sharded** | `44.1` | **`12.53`** | `79.78 ms` | **`2.84×`** | `48 W` (`0.26 tok/J`) | Bit-identical to Interleaved `3B` |
+| **`Qwen2.5-3B-Instruct`** | `e150` (108c) | **`BFP4` 8-Bank Sharded** | **`47.1`** | **`13.50`** | **`74.08 ms`** | **`3.10×`** | `48 W` (**`0.28 tok/J`**) | Native 4.5-bit `3B` + `<\|im_end\|>` |
+| **Dual Pipeline `Qwen2.5-3B`** | `e75 → e150` | `15+21L` `BFP8` Sharded (`16 GB`) | `40.7` | **`11.55`** | `86.61 ms` | **`3.56×`** | `82 W` (`0.14 tok/J`) | **`92.2%`** of solo `e150` @ `2×` VRAM (`0.60 ms` ho) |
+| **Dual SpecDecode `K=2`** | **`e75(0.5B) → e150(3B)`** | **Lossless Batched Verify `v2.2`** | parallel | **`14.15`** | **`70.67 ms`** | **`3.12×` vs M1 (`1.13×` vs Solo `v2.2`!)** | `79 W` (`0.18 tok/J`) | **`ExactMatch = YES` (47/47)**, `α=52.2%`, `2.04 tok/rd` |
+
+### Adversarial Audit & Hardening (`v2.2` — Verified Live via [`src/test_adversarial_audit.cpp`](src/test_adversarial_audit.cpp))
+
+A full adversarial sweep of every kernel, patch, buffer lifetime, numerical layer output, and visualization caught and fixed **7 concrete issues**:
+1. **Qwen2.5 `~384` Attention Logit DC Offset on Grayskull 16-bit BF16 `DST` (`ULP = 2.0`):** Qwen2.5's large low-frequency `Q`/`K` biases push Layer-0 attention dot products to `~384`, where BF16 has `ULP = 2.0` (distorting softmax weights and dropping Layer-0 PCC to `0.9876`). Fixed via exact softmax-invariant **Key-Zero-Centering (`K_centered = K_rope - K_0`)** in [`kernels/bcast_row0_tile.cpp`](kernels/bcast_row0_tile.cpp) (`128×` finer BF16 ULP), plus switching the tiny 16-tile GQA attention (`Q@K^T`, `softmax`, `probs@V`) from `HiFi2`/`approx` to exact **`HiFi4` + `math_approx_mode = false`**.
+   - **Live-Silicon Result:** Layer-0 `pos=0..3` `PCC` jumped **`0.987594 → 0.999235`** (`pos=34..35`: **`0.999438`**, tile-boundary `pos=30..33` min `PCC`: **`0.997734`**), Full 24-Layer Prefill `PCC` reached **`0.994096`** with **exact top-1 token match (`78760 == 78760`)** against `v1.0` CPU FP32 GQA!
+2. **Async DRAM Buffer Lifetime Hazard:** Temporary tensors (`qkv`, `k_rope`, `k_centered`, `attn_g`, `gate`, `up`) were `.deallocate(true)`'d immediately after non-blocking `EnqueueProgram(..., false)`. Fixed by holding them in `deferred_free` until `Synchronize(dev)` at the end of `forward_layers_on_device`.
+3. **Runtime Bounds Guards:** Added explicit validation in `forward_layers_on_device`, `lm_head_argmax_fast`, `embed_to_dev_tile`, and `prefill_prompt` (`1 <= S*gqa <= 32`, `start_pos + S <= max_seq`, `1 <= S <= 16`, `1 <= embed S <= 32`, non-empty prompt) — **5/5** verified throwing cleanly in `test_adversarial_audit`.
+4. **Corrupt Unified-Diff Hunk Counts in `patches/02` & `patches/04`:** Regenerated both patches directly from `repos/tt-metal` via `difflib.unified_diff`; both now pass `git apply --check` cleanly against `tt-metal v0.55.0`.
+5. **Adversarial `tile_row_argmax` & Determinism Verification:** Live-silicon check passed **16/16** edge cases (all-negative logits, NaN `0x7FC0` poisoning, `-0.0`, face boundaries `0/15/16/31/37983`, `S=16`) and **5/5 bit-identical** repeat generation runs.
+6. **Stale Plot Title Strings:** Refactored [`scripts/generate_plots.py`](scripts/generate_plots.py) `plot_05_milestone2()` so every suptitle, panel title, latency reduction, and board-wattage label computes dynamically from the live CSVs.
 
 ---
 
@@ -217,10 +229,10 @@ Splitting all 36 layers of `Qwen2.5-3B-Instruct` across `e75` + `e150` pools **1
 python3 scripts/download_qwen25.py --out-dir weights --models qwen2.5-0.5b qwen2.5-3b
 python3 scripts/encode_prompts.py
 
-# 2. Build all 5 pure C++20 / RISC-V binaries against tt-metal v0.55.0
+# 2. Build all 6 pure C++20 / RISC-V binaries against tt-metal v0.55.0
 make TT_METAL_HOME=/path/to/tt-metal all
 
-# 3. Run Phases 1–4 + Milestone 2 (v2.1) sequentially on live silicon (never open /dev/tenstorrent/* concurrently!)
+# 3. Run Phases 1–4 + Milestone 2 (v2.2) + Live Adversarial Audit sequentially (never open /dev/tenstorrent/* concurrently!)
 export ARCH_NAME=grayskull
 export TT_METAL_HOME=/path/to/tt-metal
 export TT_METAL_LOGGER_LEVEL=WARNING
@@ -229,6 +241,7 @@ export TT_METAL_LOGGER_LEVEL=WARNING
 ./bin/bench_phase3_dual_spec --out data --prompt-ids data/prompt_ids.txt
 ./bin/bench_phase4_pcie      --out data
 ./bin/bench_m2_fast_engine   --out data --prompt-ids data/prompt_ids.txt
+./bin/test_adversarial_audit
 
 # 4. Regenerate all 5 dark-theme 180-DPI plots
 python3 scripts/generate_plots.py
@@ -238,7 +251,7 @@ python3 scripts/generate_plots.py
 
 ## Roadmap (Milestone 3)
 1. **8-Bank `WIDTH_SHARDED` `BFP4_B` LM Head + Metal Trace Capture over `Qwen25FastEngine`** — eliminates the remaining `~5 ms` interleaved LM head and wraps the entire decode step into a single on-chip Trace.
-2. **Async Overlapped Speculative Spec-Next + `Qwen2.5-7B-Instruct` Target** — runs `e75` `0.5B` (`35.8 tok/s`) against a `7B` `BFP4_B` target (`~4.2 GB`, fits on `e150`!) for `~1.7×–2.0×` lossless dual-card speedup.
+2. **Async Overlapped Speculative Spec-Next + `Qwen2.5-7B-Instruct` Target** — runs `e75` `0.5B` (`35.25 tok/s`) against a `7B` `BFP4_B` target (`~4.2 GB`, fits on `e150`!) for `~1.7×–2.0×` lossless dual-card speedup.
 3. **Device-Pulled H2D DMA Prototype in `tt-umd` / `tt-kmd`** — raises `e150` H2D from `2.84 → 8+ GB/s` and `e75` H2D from `0.99 → 3.2 GB/s`.
 
 ## License

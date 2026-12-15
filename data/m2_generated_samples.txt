@@ -1,27 +1,27 @@
-=== M2 Qwen2.5-0.5B-Instruct (BFP8_Interleaved) on e75 [35.8266 tok/s, 4.31646x vs M1] ===
-DRAM bandwidth limitations can restrict the speed at which LLM (Large Language Model) tokens can be generated, as the data required to generate a token is limited by the amount of memory available.<|im_end|>
+=== M2 Qwen2.5-0.5B-Instruct (BFP8_Interleaved) on e75 [35.2544 tok/s, 4.24752x vs M1] ===
+DRAM bandwidth limitations limit LLM token generation because LLMs require a large amount of memory to execute, and DRAM is limited in terms of memory capacity.<|im_end|>
 
-=== M2 Qwen2.5-0.5B-Instruct (BFP4_Interleaved) on e75 [35.5303 tok/s, 4.12663x vs M1] ===
-DRAM bandwidth limits LLM token generation because it's a key component of the Turing machine, which requires a large amount of data to be generated.<|im_end|>
+=== M2 Qwen2.5-0.5B-Instruct (BFP4_Interleaved) on e75 [34.8419 tok/s, 4.04668x vs M1] ===
+DRAM bandwidth limits LLM token generation because it's a key factor in the efficiency and performance of the Turing machine, which is the core of the Turing machine.<|im_end|>
 
-=== M2 Qwen2.5-0.5B-Instruct (BFP8_Interleaved) on e150 [46.3898 tok/s, 5.58913x vs M1] ===
-DRAM bandwidth limitations can restrict the speed at which LLM (Large Language Model) tokens can be generated, as the data required to generate a token is limited by the amount of memory available.<|im_end|>
+=== M2 Qwen2.5-0.5B-Instruct (BFP8_Interleaved) on e150 [45.4332 tok/s, 5.47388x vs M1] ===
+DRAM bandwidth limitations limit LLM token generation because LLMs require a large amount of memory to execute, and DRAM is limited in terms of memory capacity.<|im_end|>
 
-=== M2 Qwen2.5-3B-Instruct (BFP8_Interleaved) on e150 [10.1649 tok/s, 2.30497x vs M1] ===
-Dynamic Random Access Memory (DRAM) has a limited bandwidth, which constrains the rate at which data can be read from or written to the memory, thereby limiting the speed at which large datasets, such as token matrices for language model training,
+=== M2 Qwen2.5-3B-Instruct (BFP8_Interleaved) on e150 [10.0771 tok/s, 2.28505x vs M1] ===
+Dynamic Random Access Memory (DRAM) has a relatively fixed bandwidth, which constrains the rate at which data can be read from and written to memory, thereby limiting the speed at which large datasets, such as token matrices for large language models (
 
-=== M2 Qwen2.5-3B-Instruct (BFP8_8BankSharded) on e150 [12.6447 tok/s, 2.86729x vs M1] ===
-Dynamic Random Access Memory (DRAM) has a limited bandwidth, which constrains the rate at which data can be read from or written to the memory, thereby limiting the speed at which large datasets, such as token matrices for language model training,
+=== M2 Qwen2.5-3B-Instruct (BFP8_8BankSharded) on e150 [12.5342 tok/s, 2.84223x vs M1] ===
+Dynamic Random Access Memory (DRAM) has a relatively fixed bandwidth, which constrains the rate at which data can be read from and written to memory, thereby limiting the speed at which large datasets, such as token matrices for large language models (
 
-=== M2 Qwen2.5-3B-Instruct (BFP4_8BankSharded) on e150 [13.6689 tok/s, 3.13507x vs M1] ===
-DRAM (Dynamic Random Access Memory) has a limited bandwidth, which constrains the speed at which data can be read and written, thereby limiting the rate at which tokens can be generated in a Large Language Model (LLM) due to the
+=== M2 Qwen2.5-3B-Instruct (BFP4_8BankSharded) on e150 [13.4993 tok/s, 3.09618x vs M1] ===
+Dynamic Random Access Memory (DRAM) has a limited bandwidth, which constrains the rate at which tokens can be generated in Large Language Models (LLMs) due to the sequential nature of data read operations in DRAM.<|im_end|>
 
-=== M2 Solo e150 Qwen2.5-3B v2 (12.6595 tok/s) ===
-Dynamic Random Access Memory (DRAM) has a limited bandwidth, which constrains the rate at which data can be read from or written to the memory, thereby limiting the speed at which large datasets, such as token matrices for language model training,
+=== M2 Solo e150 Qwen2.5-3B v2 (12.5342 tok/s) ===
+Dynamic Random Access Memory (DRAM) has a relatively fixed bandwidth, which constrains the rate at which data can be read from and written to memory, thereby limiting the speed at which large datasets, such as token matrices for large language models (
 
-=== M2 Dual-Card Speculative Decoding K=3 (12.3194 tok/s, 0.973133x vs solo v2, ExactMatch=YES) ===
-Dynamic Random Access Memory (DRAM) has a limited bandwidth, which constrains the rate at which data can be read from or written to the memory, thereby limiting the speed at which large datasets, such as token matrices for language model training,
+=== M2 Dual-Card Speculative Decoding K=3 (12.6956 tok/s, 1.01288x vs solo v2, ExactMatch=YES) ===
+Dynamic Random Access Memory (DRAM) has a relatively fixed bandwidth, which constrains the rate at which data can be read from and written to memory, thereby limiting the speed at which large datasets, such as token matrices for large language models (
 
-=== M2 Dual-Card Qwen2.5-3B Pipeline v2 (11.6716 tok/s, ho=0.614683 ms) ===
-Dynamic Random Access Memory (DRAM) has a limited bandwidth, which constrains the speed at which data can be read and written, thus limiting the throughput of token generation in large language models (LLMs), as more tokens require faster and more
+=== M2 Dual-Card Qwen2.5-3B Pipeline v2 (11.546 tok/s, ho=0.599805 ms) ===
+Dynamic Random Access Memory (DRAM) has a relatively slow access time, which limits the rate at which data can be read from or written to it. This slow access time constrains the speed at which large datasets, such as those used for
 

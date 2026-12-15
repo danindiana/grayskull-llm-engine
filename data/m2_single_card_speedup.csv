@@ -1,7 +1,7 @@
 card,model,mode,prompt_tokens,decode_tokens,prefill_ms,prefill_tps,decode_ms,decode_tps,ms_per_tok,speedup_vs_m1,power_w
-e75,Qwen2.5-0.5B-Instruct,BFP8_Interleaved,36,38,285.12,126.26,1060.66,35.83,27.91,4.316,30.0
-e75,Qwen2.5-0.5B-Instruct,BFP4_Interleaved,36,29,287.33,125.29,816.20,35.53,28.14,4.127,30.0
-e150,Qwen2.5-0.5B-Instruct,BFP8_Interleaved,36,38,222.27,161.97,819.15,46.39,21.56,5.589,46.0
-e150,Qwen2.5-3B-Instruct,BFP8_Interleaved,36,47,980.03,36.73,4623.75,10.16,98.38,2.305,48.0
-e150,Qwen2.5-3B-Instruct,BFP8_8BankSharded,36,47,805.46,44.70,3716.96,12.64,79.08,2.867,48.0
-e150,Qwen2.5-3B-Instruct,BFP4_8BankSharded,36,47,752.64,47.83,3438.46,13.67,73.16,3.135,48.0
+e75,Qwen2.5-0.5B-Instruct,BFP8_Interleaved,36,32,292.40,123.12,907.69,35.25,28.37,4.248,29.0
+e75,Qwen2.5-0.5B-Instruct,BFP4_Interleaved,36,32,293.61,122.61,918.43,34.84,28.70,4.047,29.0
+e150,Qwen2.5-0.5B-Instruct,BFP8_Interleaved,36,32,229.68,156.74,704.33,45.43,22.01,5.474,46.0
+e150,Qwen2.5-3B-Instruct,BFP8_Interleaved,36,47,990.37,36.35,4664.05,10.08,99.24,2.285,48.0
+e150,Qwen2.5-3B-Instruct,BFP8_8BankSharded,36,47,815.81,44.13,3749.73,12.53,79.78,2.842,48.0
+e150,Qwen2.5-3B-Instruct,BFP4_8BankSharded,36,44,763.68,47.14,3259.42,13.50,74.08,3.096,48.0
