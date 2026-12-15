@@ -4,6 +4,16 @@
 
 ---
 
+## Visual Overview (`diagrams/`)
+
+![Why Grayskull Has Zero Fan Hysteresis & Closed-Loop Motherboard PWM Fix](diagrams/01_grayskull_vs_wh_bh_thermal_stack.png)
+
+![Grayskull Thermal Headroom & Closed-Loop 4C Hysteresis Curve](diagrams/02_hwmon_pwm_hysteresis_curve.png)
+
+*Editable Mermaid sources live alongside the PNGs in [`diagrams/`](diagrams/) and can be regenerated via [`generate_fan_diagrams.py`](generate_fan_diagrams.py).*
+
+---
+
 ## 1. Forensic Evidence Across All Three Stack Layers (`spinoza`)
 
 ### A. Live Silicon ARC Telemetry (`pyluwen` — [`spinoza_fan_telemetry_snapshot.txt`](spinoza_fan_telemetry_snapshot.txt))

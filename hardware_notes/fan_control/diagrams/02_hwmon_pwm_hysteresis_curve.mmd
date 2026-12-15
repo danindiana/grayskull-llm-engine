@@ -1,0 +1,4 @@
+flowchart LR
+    T["hwmon temp1_input (°C)"] -->|"<= 40°C"| P1["33% Quiet Idle PWM"]
+    T -->|"40°C -> 68°C (+4°C Hysteresis)"| P2["Smooth Linear Ramp (No Acoustic Hunting)"]
+    T -->|">= 68°C"| P3["100% Fail-Safe (7°C Margin Below 75°C Max)"]

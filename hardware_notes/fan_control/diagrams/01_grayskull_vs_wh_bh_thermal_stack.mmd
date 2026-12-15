@@ -1,0 +1,11 @@
+flowchart TB
+    subgraph GS["Stock Grayskull e75/e150 (Open Loop)"]
+        G1["tt-kmd hwmon (Read-Only: temp1, power1, in0, curr1)"] --> G2["ARC L2 FW 1.7.0.0 (No PWM Opcode, fan_speed=0xFF)"]
+        G2 --> G3["No M3 BMC (m3_app_fw=0x0)"]
+        G4["Stock Blower: Fixed High RPM (Zero Hysteresis)"]
+    end
+    subgraph FIX["Recommended Closed-Loop Workaround (Zero FW Risk)"]
+        F1["tt-kmd grayskull temp1_input (e150 & e75)"] --> F2["CoolerControl / fancontrol (Curve + 4C Hysteresis)"]
+        F2 --> F3["Motherboard 4-Pin PWM Headers (nct6775)"]
+        F3 --> F4["Quiet 4-Pin Blower / 3D-Printed Noctua Shroud"]
+    end
