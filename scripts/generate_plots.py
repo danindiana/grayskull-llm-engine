@@ -466,6 +466,160 @@ def plot_04_phase4():
     plt.close(fig)
 
 
+# ============================================================================
+# PLOT 5: Milestone 2 — v1 vs v2.1 Full-Stack Speedup & Dual-Card SpecDecode Win
+# ============================================================================
+def plot_05_milestone2():
+    df_sc = pd.read_csv(os.path.join(DATA_DIR, "m2_single_card_speedup.csv"))
+    df_sp = pd.read_csv(os.path.join(DATA_DIR, "m2_dual_speculative_v2.csv"))
+    df_pp = pd.read_csv(os.path.join(DATA_DIR, "m2_dual_pipeline_v2.csv"))
+
+    fig, axes = plt.subplots(2, 2, figsize=(17, 10.5), dpi=180)
+    plt.subplots_adjust(hspace=0.38, wspace=0.26)
+
+    # Panel A: Milestone 1 (v1) vs Milestone 2 (v2.1) Real Qwen2.5 Decode tok/s
+    ax = axes[0, 0]
+    style_ax(ax)
+    e75_05 = df_sc[(df_sc["card"] == "e75") & (df_sc["mode"] == "BFP8_Interleaved")].iloc[0]
+    e150_05 = df_sc[(df_sc["card"] == "e150") & (df_sc["model"] == "Qwen2.5-0.5B-Instruct")].iloc[0]
+    e150_3b_i = df_sc[(df_sc["model"] == "Qwen2.5-3B-Instruct") & (df_sc["mode"] == "BFP8_Interleaved")].iloc[0]
+    e150_3b_s8 = df_sc[(df_sc["model"] == "Qwen2.5-3B-Instruct") & (df_sc["mode"] == "BFP8_8BankSharded")].iloc[0]
+    e150_3b_s4 = df_sc[(df_sc["model"] == "Qwen2.5-3B-Instruct") & (df_sc["mode"] == "BFP4_8BankSharded")].iloc[0]
+    pipe_v2 = df_pp.iloc[0]
+    spec_k2 = df_sp[df_sp["draft_K"] == 2].iloc[0]
+
+    lbls = [
+        "0.5B e75\n(BFP8)",
+        "0.5B e150\n(BFP8)",
+        "3B e150\n(BFP8 Int)",
+        "3B e150\n(BFP8 Shrd)",
+        "3B e150\n(BFP4 Shrd)",
+        "3B Dual Pipe\n(16 GB)",
+        "3B Dual Spec\n(K=2 Exact)",
+    ]
+    v1_vals = [8.30, 8.30, 4.41, 4.41, 4.36, 3.24, 4.54]
+    v2_vals = [
+        e75_05["decode_tps"], e150_05["decode_tps"],
+        e150_3b_i["decode_tps"], e150_3b_s8["decode_tps"], e150_3b_s4["decode_tps"],
+        pipe_v2["decode_tps"], spec_k2["verified_tps"],
+    ]
+    x = np.arange(len(lbls))
+    w = 0.36
+    ax.bar(x - w / 2, v1_vals, w, color=ORANGE, alpha=0.88, label="Milestone 1 (v1.0 Baseline)")
+    ax.bar(x + w / 2, v2_vals, w, color=GREEN,  alpha=0.95, label="Milestone 2 (v2.1 Full-Stack)")
+    for i in range(len(x)):
+        gain = v2_vals[i] / v1_vals[i]
+        ax.text(i + w / 2, v2_vals[i] + 0.9, f"{v2_vals[i]:.1f}\n({gain:.2f}×)",
+                ha="center", va="bottom", fontsize=7.8, color=GREEN, fontweight="bold")
+        ax.text(i - w / 2, v1_vals[i] + 0.6, f"{v1_vals[i]:.1f}",
+                ha="center", va="bottom", fontsize=7.4, color=ORANGE)
+    ax.set_xticks(x)
+    ax.set_xticklabels(lbls, fontsize=8.0)
+    ax.set_ylabel("End-to-End Real Qwen2.5 Decode (tok/s)")
+    ax.set_ylim(0, max(v2_vals) * 1.28)
+    ax.set_title("A. Milestone 1 → Milestone 2 End-to-End Decode Speedup (2.3× to 5.6×)")
+    ax.legend(loc="upper right")
+
+    # Panel B: Qwen2.5-3B-Instruct Latency Progression Waterfall (ms/token)
+    ax = axes[0, 1]
+    style_ax(ax)
+    wf_lbls = [
+        "M1 v1.0\nHost GQA +\n9.7MB Logits",
+        "M2 v2.1\nOn-Dev GQA +\nSwiGLU + ArgMax",
+        "M2 v2.1\n+ 8-Bank BFP8\nDRAM Sharded",
+        "M2 v2.1\n+ 8-Bank BFP4\nDRAM Sharded",
+        "M2 v2.1 Dual\nSpecDecode K=2\n(ExactMatch=YES)",
+    ]
+    wf_ms = [
+        1000.0 / 4.41,
+        e150_3b_i["ms_per_tok"],
+        e150_3b_s8["ms_per_tok"],
+        e150_3b_s4["ms_per_tok"],
+        1000.0 / spec_k2["verified_tps"],
+    ]
+    wf_cols = [ORANGE, YELLOW, CYAN, PURPLE, GREEN]
+    xw = np.arange(len(wf_lbls))
+    ax.bar(xw, wf_ms, 0.56, color=wf_cols)
+    for i, m in enumerate(wf_ms):
+        tps = 1000.0 / m
+        ax.text(i, m + 5.0, f"{m:.1f} ms\n({tps:.2f} tok/s)", ha="center", va="bottom",
+                fontsize=8.2, color=wf_cols[i], fontweight="bold")
+    ax.set_xticks(xw)
+    ax.set_xticklabels(wf_lbls, fontsize=7.8)
+    ax.set_ylabel("Effective Latency per Verified 3B Token (ms)")
+    ax.set_ylim(0, max(wf_ms) * 1.25)
+    ax.set_title("B. Qwen2.5-3B Latency Waterfall: 226.8 ms → 69.7 ms (-69.3%!)")
+
+    # Panel C: Dual-Card Speculative Decoding v2.1 Wall Time (Beating Solo e150 v2!)
+    ax = axes[1, 0]
+    style_ax(ax)
+    solo_v2 = df_sp[df_sp["mode"] == "solo_e150_3B_v2"].iloc[0]
+    sp_rows = df_sp[df_sp["mode"] != "solo_e150_3B_v2"].sort_values("draft_K").reset_index(drop=True)
+    xc = np.arange(1 + len(sp_rows))
+    clbls = ["Solo e150\n3B v2 Sharded\n(12.66 tok/s)"] + [
+        f"Dual Spec K={int(r['draft_K'])}\n({r['verified_tps']:.2f} tok/s,\n{r['speedup_vs_solo_v2']:.2f}×)"
+        for _, r in sp_rows.iterrows()
+    ]
+    ax.bar(0, solo_v2["total_ms"], 0.48, color=YELLOW, label="Solo e150 3B v2 (47 passes)")
+    ax.bar(xc[1:], sp_rows["draft_ms"], 0.48, color=CYAN, label="e75 Draft Time (0.5B v2 @ 35.8 tok/s)")
+    ax.bar(xc[1:], sp_rows["verify_ms"], 0.48, bottom=sp_rows["draft_ms"], color=PURPLE,
+           label="e150 Batched Verify (3B v2 Sharded)")
+    ax.axhline(solo_v2["total_ms"], color=YELLOW, ls="--", lw=1.5)
+    ax.text(0, solo_v2["total_ms"] + 80, f"{solo_v2['total_ms']:.0f} ms\n(1.00×)",
+            ha="center", va="bottom", fontsize=8.5, color=YELLOW, fontweight="bold")
+    for i, r in sp_rows.iterrows():
+        col = GREEN if r["speedup_vs_solo_v2"] >= 1.0 else ORANGE
+        y_txt = r["total_ms"] - 360 if i == 0 else r["total_ms"] + 110
+        ax.text(i + 1, y_txt,
+                f"{r['total_ms']:.0f} ms ({r['speedup_vs_solo_v2']:.2f}×)\nExactMatch=YES",
+                ha="center", va="bottom", fontsize=8.2, color=col if i > 0 else BG, fontweight="bold",
+                bbox=dict(boxstyle="round,pad=0.22", fc=GREEN, ec="none", alpha=0.92) if i == 0 else None)
+    ax.set_xticks(xc)
+    ax.set_xticklabels(clbls, fontsize=8.5)
+    ax.set_ylabel("Total Wall Time for 47 Verified 3B Tokens (ms)")
+    ax.set_ylim(0, max(solo_v2["total_ms"], sp_rows["total_ms"].max()) * 1.38)
+    ax.set_title("C. Dual SpecDecode K=2 Beats Solo e150 v2 (14.35 vs 12.66 tok/s)")
+    ax.legend(loc="upper right", fontsize=8.0)
+
+    # Panel D: Energy Efficiency (Tokens / Joule) & Board Power (W)
+    ax = axes[1, 1]
+    style_ax(ax)
+    eff_lbls = [
+        "0.5B e75\n(30 W)",
+        "0.5B e150\n(46 W)",
+        "3B e150\nBFP8 (48 W)",
+        "3B e150\nBFP4 (48 W)",
+        "3B Dual Pipe\n(82 W)",
+        "3B Dual Spec\nK=2 (80 W)",
+    ]
+    eff_tpj = [
+        e75_05["decode_tps"] / e75_05["power_w"],
+        e150_05["decode_tps"] / e150_05["power_w"],
+        e150_3b_s8["decode_tps"] / e150_3b_s8["power_w"],
+        e150_3b_s4["decode_tps"] / e150_3b_s4["power_w"],
+        pipe_v2["decode_tps"] / pipe_v2["total_power_w"],
+        spec_k2["verified_tps"] / spec_k2["total_power_w"],
+    ]
+    eff_cols = [CYAN, GREEN, PURPLE, PINK, YELLOW, GREEN]
+    xe = np.arange(len(eff_lbls))
+    ax.bar(xe, eff_tpj, 0.55, color=eff_cols)
+    for i, val in enumerate(eff_tpj):
+        ax.text(i, val + 0.03, f"{val:.2f}\ntok/J", ha="center", va="bottom",
+                fontsize=8.3, color=eff_cols[i], fontweight="bold")
+    ax.set_xticks(xe)
+    ax.set_xticklabels(eff_lbls, fontsize=8.2)
+    ax.set_ylabel("Energy Efficiency (Tokens / Joule)")
+    ax.set_ylim(0, max(eff_tpj) * 1.28)
+    ax.set_title("D. Energy Efficiency: 1.19 tok/J (0.5B) & 0.28 tok/J (3B)")
+
+    fig.suptitle(
+        "Milestone 2 (v2.1): Full-Stack On-Device Grayskull LLM Engine — 46.4 tok/s (0.5B), 13.7 tok/s (3B), 14.35 tok/s Dual SpecDecode",
+        fontsize=13.5, fontweight="bold", y=0.985, color=TEXT,
+    )
+    plt.savefig(os.path.join(PLOT_DIR, "05_milestone2_v1_vs_v2_speedup.png"), bbox_inches="tight", facecolor=BG)
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     if os.path.exists(os.path.join(DATA_DIR, "phase1a_bfp4_dram_sharded.csv")):
         plot_01_phase1()
@@ -479,3 +633,6 @@ if __name__ == "__main__":
     if os.path.exists(os.path.join(DATA_DIR, "phase4_pcie_llm_payload_sweep.csv")):
         plot_04_phase4()
         print("Generated plots/04_phase4_pcie_llm_handoff.png")
+    if os.path.exists(os.path.join(DATA_DIR, "m2_single_card_speedup.csv")):
+        plot_05_milestone2()
+        print("Generated plots/05_milestone2_v1_vs_v2_speedup.png")

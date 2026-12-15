@@ -1,0 +1,4 @@
+mode,draft_K,verified_tokens,rounds,accept_rate,toks_per_round,draft_ms,verify_ms,total_ms,verified_tps,speedup_vs_solo_v2,exact_match,total_power_w
+solo_e150_3B_v2,0,47,47,1.000,1.00,0.00,3712.62,3712.62,12.66,1.000,1,48.0
+spec_v2_e75_0.5B_to_e150_3B,2,47,23,0.5435,2.04,1298.31,1976.70,3275.03,14.35,1.134,1,80.0
+spec_v2_e75_0.5B_to_e150_3B,3,47,22,0.3939,2.14,1847.11,1968.01,3815.12,12.32,0.973,1,80.0

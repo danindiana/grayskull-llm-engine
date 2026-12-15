@@ -33,9 +33,9 @@ LDFLAGS := -stdlib=libc++ -lc++ -lc++abi \
            $(TT_BUILD)/lib/libdevice.so \
            -ldl -lpthread -latomic
 
-TARGETS := bin/bench_phase1_decode bin/bench_phase2_kernels bin/bench_phase3_dual_spec bin/bench_phase4_pcie
+TARGETS := bin/bench_phase1_decode bin/bench_phase2_kernels bin/bench_phase3_dual_spec bin/bench_phase4_pcie bin/bench_m2_fast_engine
 
-.PHONY: all clean phase1 phase2 phase3 phase4
+.PHONY: all clean phase1 phase2 phase3 phase4 milestone2
 
 all: $(TARGETS)
 
@@ -43,9 +43,16 @@ phase1: bin/bench_phase1_decode
 phase2: bin/bench_phase2_kernels
 phase3: bin/bench_phase3_dual_spec
 phase4: bin/bench_phase4_pcie
+milestone2: bin/bench_m2_fast_engine
 
 bin:
 	mkdir -p bin
+
+bin/probe_m2_ops: src/probe_m2_ops.cpp include/gllm_common.hpp | bin
+	$(CXX) $(CXXFLAGS) -o $@ src/probe_m2_ops.cpp $(LDFLAGS)
+
+bin/bench_m2_fast_engine: src/bench_m2_fast_engine.cpp include/gllm_common.hpp include/qwen25_fast_engine.hpp | bin
+	$(CXX) $(CXXFLAGS) -o $@ src/bench_m2_fast_engine.cpp $(LDFLAGS)
 
 bin/bench_phase1_decode: src/bench_phase1_decode.cpp include/gllm_common.hpp include/qwen25_engine.hpp | bin
 	$(CXX) $(CXXFLAGS) -o $@ src/bench_phase1_decode.cpp $(LDFLAGS)

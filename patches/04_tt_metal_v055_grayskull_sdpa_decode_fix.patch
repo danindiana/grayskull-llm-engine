@@ -1,0 +1,30 @@
+From: grayskull-llm-engine <danindiana@github.com>
+Subject: [PATCH] sdpa_decode/rt_args_common.hpp: Fix Grayskull TILE_HEIGHT/FACE_WIDTH macro collision
+
+On Grayskull, tt_llk_grayskull/common/inc/ckernel_defs.h defines preprocessor
+macros `#define TILE_HEIGHT (32)` and `#define FACE_WIDTH (16)`.
+When sdpa_decode's TRISC compute kernel includes rt_args_common.hpp, which
+includes tt-metalium/constants.hpp (`constexpr uint32_t TILE_HEIGHT = 32;`),
+the macro expands inside the constexpr declaration and breaks JIT compilation
+with:
+  error: expected unqualified-id before '(' token
+    uint32_t pst_value = valid_seq_len / tt::constants::TILE_HEIGHT;
+
+Guard-undefining the LLK macros (or using literal 32) restores clean TRISC
+compilation for sdpa_decode on Grayskull.
+
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp
+@@ -1,6 +1,11 @@
+ // SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+ //
+ // SPDX-License-Identifier: Apache-2.0
++#ifdef TILE_HEIGHT
++#undef TILE_HEIGHT
++#endif
++#ifdef FACE_WIDTH
++#undef FACE_WIDTH
++#endif
+ #include <tt-metalium/constants.hpp>
+ 
+ static inline std::tuple<uint32_t, uint32_t, uint32_t, uint32_t> get_runtime_args(

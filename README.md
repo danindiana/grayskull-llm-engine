@@ -6,14 +6,40 @@
 
 ---
 
-## Executive Summary — Four Engineering Pillars Verified on Live Silicon
+## Executive Summary — Milestone 1 + Milestone 2 (`v2.1`) Verified on Live Silicon
 
-| Phase | Engineering Pillar | Hardware / Weights | Headline Live-Silicon Result |
+| Milestone / Phase | Engineering Pillar | Hardware / Weights | Headline Live-Silicon Result |
 | :--- | :--- | :--- | :--- |
+| **Milestone 2 (`v2.1`)** | **Full-Stack On-Device Engine (`Qwen25FastEngine`): Multi-Core On-Device RoPE+KV+GQA + 8-Bank `BFP4`/`BFP8` Sharded + Fused L1 SwiGLU + RISC-V `tile_row_argmax`** | `196` cores (`e75` + `e150`), real `Qwen2.5-0.5B` & `Qwen2.5-3B` | **`46.39 tok/s`** (`5.59×` vs M1) on `0.5B` (`e150`, `46 W`); **`35.83 tok/s`** (`4.32×`, `1.19 tok/J` @ `30 W`) on `e75`; **`13.67 tok/s`** (`3.14×`) on `3B` `BFP4` 8-bank sharded; **`14.35 tok/s` Dual-Card Lossless SpecDecode (`1.13×` over Solo `v2`, `3.16×` vs M1, `ExactMatch=YES` 47/47)**; **`11.67 tok/s`** (`3.60×`) Dual-Card 16 GB Pipeline! |
 | **Phase 1** | **Native `BFP4_B` 8-Bank `WIDTH_SHARDED` DRAM + Metal Trace Replay + Real Qwen2.5 Gen** | `e150` (108c) + `e75` (88c), real `Qwen2.5-0.5B` & `Qwen2.5-3B` | **`2.65×` speedup** on `gate_proj (2048×11008)` (`628 → 237 µs`, `PCC=0.9927`); **`69.6 tok/s`** (`0.5B`) & **`12.64 tok/s`** (`3B`) full-stack Trace (`PCC=1.000000`); coherent real English text in `BFP8` & `BFP4`! |
 | **Phase 2** | **Custom Bare-Metal RISC-V Tensix L1 Fused Kernels & 2D-Torus NOC0 Multicast** | `108/108c` (`e150`) & `88/88c` (`e75`), custom `.cpp` Tensix kernels | **Fused L1 SwiGLU:** **`22.72×` faster** (`586.9 → 25.8 µs`) on `0.5B` decode, **`10.93×`** (`597 → 54.6 µs`) on `3B` decode, **`1.35×–1.40×`** on DRAM-bound prefill (`PCC=0.999949`); **NOC0 Multicast:** **`12.01×` faster** (**`948.7 GB/s`** fan-out)! |
-| **Phase 3** | **Dual-Card `Qwen2.5-3B` Pipeline (`16 GB` DRAM) & Lossless Speculative Decoding (`0.5B → 3B`)** | `196` cores (`e75` + `e150`) live via `CreateDevices({0, 1})` | **100% lossless (`ExactMatch=YES`, 47/47 tokens)** across `K=3..6` (`α=51.8%`, **`3.13` tok/round**); cuts `e150` verifier compute **`2.93×`** (`10,351 → 3,528 ms`); sub-ms (`0.61 ms`) `BFP8` dual-card pipeline handoff! |
-| **Phase 4** | **`tt-kmd` / `tt-umd` / `tt-metal` Open-Source Patch Set & LLM PCIe Handoff Sweep** | `e75` (Dual-Prom21 Gen3 ×4) ↔ `e150` (Gen4 ×16), `56 KiB..4 MiB` | `Qwen2.5-3B` decode tile (`68 KiB BFP8`) crosses PCIe in **`95.6 µs`** (`-51.8%` vs naive BF16); `Batch_1024` drops **`-69.6%`** (`4.95 → 1.51 ms`); includes real `typecast` patch, hugepage setup script & DMA H2D blueprint! |
+| **Phase 3** | **Dual-Card `Qwen2.5-3B` Pipeline (`16 GB` DRAM) & Lossless Speculative Decoding (`0.5B → 3B`)** | `196` cores (`e75` + `e150`) live via `CreateDevices({0, 1})` | Baseline `v1.0` proved **100% lossless (`ExactMatch=YES`, 47/47)** across `K=3..6` (`3.13` tok/round, **`2.93×`** verifier compute cut), directly guiding Milestone 2's **`14.35 tok/s`** win! |
+| **Phase 4** | **`tt-kmd` / `tt-umd` / `tt-metal` Open-Source Patch Set & LLM PCIe Handoff Sweep** | `e75` (Dual-Prom21 Gen3 ×4) ↔ `e150` (Gen4 ×16), `56 KiB..4 MiB` | `Qwen2.5-3B` decode tile (`68 KiB BFP8`) crosses PCIe in **`95.6 µs`** (`-51.8%` vs naive BF16); `Batch_1024` drops **`-69.6%`** (`4.95 → 1.51 ms`); includes `typecast` & `sdpa_decode` Grayskull patches, hugepage setup script & DMA H2D blueprint! |
+
+---
+
+## Milestone 2 (`v2.1`): Full-Stack On-Device Grayskull LLM Engine (`Qwen25FastEngine`)
+
+Milestone 2 wired all four breakthroughs into a single **zero-PCIe-roundtrip-per-layer** engine ([`include/qwen25_fast_engine.hpp`](include/qwen25_fast_engine.hpp)) backed by **4 new custom integer-only bare-metal RISC-V Tensix kernels**:
+1. **[`kernels/tile_row_argmax.cpp`](kernels/tile_row_argmax.cpp) (`108` / `88` cores):** Direct `TILE`-layout BF16 row argmax via branchless IEEE-754 integer ordering (`0` soft-float, `0` untilize) — shrinks LM-head PCIe readback from **`9.72 MB` → `13.8 KiB` (`~72 µs` / chunk, `> 200×` faster!)**.
+2. **[`kernels/qkv_split_to_heads.cpp`](kernels/qkv_split_to_heads.cpp) (`n_kv = 2` parallel cores):** Splits `QKV` into grouped `[1, n_kv, 32, hd]` tiles (packing up to `4` speculative tokens × `8` Q-heads = `32` rows into **one exact Grayskull tile!**) + emits exact BF16 `rotate_half` via sign-bit XOR (`b ^ 0x8000`).
+3. **[`kernels/kv_cache_insert.cpp`](kernels/kv_cache_insert.cpp) (`n_kv = 2` parallel cores):** Multi-token in-place on-device DRAM KV-cache writer supporting `S = 1..4` tokens across tile boundaries.
+4. **[`kernels/attn_heads_to_hidden.cpp`](kernels/attn_heads_to_hidden.cpp) (`14` / `16` head-parallel cores):** One Tensix core per attention head writing disjoint `hd_tiles` back to `[1, 1, 32, D]`, feeding directly into **8-bank `WIDTH_SHARDED` `BFP4_B`/`BFP8_B` DRAM projections** + our **108/88-core Fused L1 SwiGLU**!
+
+![Milestone 2 (v2.1): Full-Stack v1 vs v2.1 Speedup & Dual-Card Speculative Win](plots/05_milestone2_v1_vs_v2_speedup.png)
+
+### Milestone 2 Live-Silicon Results (`data/m2_*.csv`)
+
+| Workload / Deployment | Card(s) | Format / Mode | Prefill (`tok/s`) | **Decode (`tok/s`)** | Latency (`ms/tok`) | **Speedup vs M1 (`v1.0`)** | Power / Efficiency | Exact Match / Notes |
+| :--- | :---: | :--- | ---: | ---: | ---: | :---: | :---: | :--- |
+| **`Qwen2.5-0.5B-Instruct`** | `e75` (88c) | `BFP8` On-Device `v2.1` | **`126.3`** | **`35.83`** | `27.91 ms` | **`4.32×`** | `30 W` (**`1.19 tok/J`**) | Coherent English + `<\|im_end\|>` |
+| **`Qwen2.5-0.5B-Instruct`** | `e75` (88c) | `BFP4` On-Device `v2.1` | `125.3` | **`35.53`** | `28.14 ms` | **`4.13×`** | `30 W` (`1.18 tok/J`) | Native 4.5-bit weights |
+| **`Qwen2.5-0.5B-Instruct`** | `e150` (108c) | `BFP8` On-Device `v2.1` | **`162.0`** | **`46.39`** | **`21.56 ms`** | **`5.59×`** | `46 W` (`1.01 tok/J`) | Bit-identical to `e75` output |
+| **`Qwen2.5-3B-Instruct`** | `e150` (108c) | `BFP8` Interleaved `v2.1` | `36.7` | **`10.16`** | `98.38 ms` | **`2.30×`** | `48 W` (`0.21 tok/J`) | `0` PCIe syncs in 36L loop |
+| **`Qwen2.5-3B-Instruct`** | `e150` (108c) | **`BFP8` 8-Bank Sharded** | `44.7` | **`12.64`** | `79.08 ms` | **`2.87×`** | `48 W` (`0.26 tok/J`) | Matches raw Phase 1B Trace ceiling! |
+| **`Qwen2.5-3B-Instruct`** | `e150` (108c) | **`BFP4` 8-Bank Sharded** | **`47.8`** | **`13.67`** | **`73.16 ms`** | **`3.14×`** | `48 W` (**`0.28 tok/J`**) | Native 4.5-bit `3B` > `13.6 tok/s`! |
+| **Dual Pipeline `Qwen2.5-3B`** | `e75 → e150` | `15+21L` `BFP8` Sharded (`16 GB`) | `41.2` | **`11.67`** | `85.68 ms` | **`3.60×`** | `82 W` (`0.14 tok/J`) | **`92.3%`** of solo `e150` @ `2×` VRAM (`0.61 ms` ho) |
+| **Dual SpecDecode `K=2`** | **`e75(0.5B) → e150(3B)`** | **Lossless Batched Verify `v2.1`** | parallel | **`14.35`** | **`69.69 ms`** | **`3.16×` vs M1 (`1.13×` vs Solo `v2`!)** | `80 W` (`0.18 tok/J`) | **`ExactMatch = YES` (47/47)**, `α=54.3%`, `2.04 tok/rd` |
 
 ---
 
@@ -180,6 +206,7 @@ Splitting all 36 layers of `Qwen2.5-3B-Instruct` across `e75` + `e150` pools **1
 - [`patches/01_setup_grayskull_hugepages.sh`](patches/01_setup_grayskull_hugepages.sh): Provisions `4 × 1 GiB` hugepages (`2` DMA channels × `2` cards), fixing `NumHostMemChannels: 1 < 2`.
 - [`patches/02_tt_metal_v055_grayskull_typecast.patch`](patches/02_tt_metal_v055_grayskull_typecast.patch): Unified diff against `tt-metal v0.55.0` (`ttnn/cpp/ttnn/operations/copy.hpp`) routing the 2-dtype `ttnn::typecast` overload on Grayskull to `ttnn::experimental::typecast`.
 - [`patches/03_tt_kmd_umd_h2d_dma_blueprint.md`](patches/03_tt_kmd_umd_h2d_dma_blueprint.md): Source-line-referenced audit of `tt-kmd/grayskull.c` (`BAR0` WC TLB PIO vs bus-mastering DMA) explaining the `3.8×` H2D/D2H asymmetry and blueprint for device-pulled H2D DMA + `pci_p2pdma`.
+- [`patches/04_tt_metal_v055_grayskull_sdpa_decode_fix.patch`](patches/04_tt_metal_v055_grayskull_sdpa_decode_fix.patch): Real unified fix for the `tt_llk_grayskull/common/inc/ckernel_defs.h` `#define TILE_HEIGHT (32)` / `FACE_WIDTH (16)` macro collision that breaks `sdpa_decode` TRISC JIT compilation on Grayskull.
 
 ---
 
@@ -190,10 +217,10 @@ Splitting all 36 layers of `Qwen2.5-3B-Instruct` across `e75` + `e150` pools **1
 python3 scripts/download_qwen25.py --out-dir weights --models qwen2.5-0.5b qwen2.5-3b
 python3 scripts/encode_prompts.py
 
-# 2. Build all 4 pure C++20 / RISC-V binaries against tt-metal v0.55.0
+# 2. Build all 5 pure C++20 / RISC-V binaries against tt-metal v0.55.0
 make TT_METAL_HOME=/path/to/tt-metal all
 
-# 3. Run Phases 1–4 sequentially on live silicon (never open /dev/tenstorrent/* concurrently!)
+# 3. Run Phases 1–4 + Milestone 2 (v2.1) sequentially on live silicon (never open /dev/tenstorrent/* concurrently!)
 export ARCH_NAME=grayskull
 export TT_METAL_HOME=/path/to/tt-metal
 export TT_METAL_LOGGER_LEVEL=WARNING
@@ -201,16 +228,17 @@ export TT_METAL_LOGGER_LEVEL=WARNING
 ./bin/bench_phase2_kernels   --out data
 ./bin/bench_phase3_dual_spec --out data --prompt-ids data/prompt_ids.txt
 ./bin/bench_phase4_pcie      --out data
+./bin/bench_m2_fast_engine   --out data --prompt-ids data/prompt_ids.txt
 
-# 4. Regenerate all 4 dark-theme 180-DPI plots
+# 4. Regenerate all 5 dark-theme 180-DPI plots
 python3 scripts/generate_plots.py
 ```
 
 ---
 
-## Roadmap (Milestone 2)
-1. **On-Device Grayskull `RoPE + Paged KV-Cache + FlashDecode` RISC-V Kernel** — eliminates the `36` host GQA roundtrips per token in `Qwen25Engine`, pushing real `Qwen2.5-0.5B` draft on `e75` to `~55+ tok/s` and unlocking **`1.5×–2.0×` wall-clock dual-card speculative decoding speedup**.
-2. **End-to-End 8-Bank `WIDTH_SHARDED` `BFP4_B` Transformer Block** — wires Phase 1A's **`2.65×`** sharded matmuls + Phase 2's **`22.7×`** fused L1 SwiGLU + **`12.0×`** NOC0 multicast into a single Metal Trace loop.
+## Roadmap (Milestone 3)
+1. **8-Bank `WIDTH_SHARDED` `BFP4_B` LM Head + Metal Trace Capture over `Qwen25FastEngine`** — eliminates the remaining `~5 ms` interleaved LM head and wraps the entire decode step into a single on-chip Trace.
+2. **Async Overlapped Speculative Spec-Next + `Qwen2.5-7B-Instruct` Target** — runs `e75` `0.5B` (`35.8 tok/s`) against a `7B` `BFP4_B` target (`~4.2 GB`, fits on `e150`!) for `~1.7×–2.0×` lossless dual-card speedup.
 3. **Device-Pulled H2D DMA Prototype in `tt-umd` / `tt-kmd`** — raises `e150` H2D from `2.84 → 8+ GB/s` and `e75` H2D from `0.99 → 3.2 GB/s`.
 
 ## License
