@@ -1388,6 +1388,196 @@ static void run_phase2i_fused_qknorm_rope(IDevice* dev, const std::string& card_
     }
 }
 
+// ============================================================================
+// PHASE 2J: Hybrid TRISC (Softmax) + NCRISC RV32I (Exact BF16 Top-8) MoE Router
+// Refactors RedFuser (arXiv:2603.10026) & Mega-Gate SRAM MoE Routing.
+// Eliminates full [M, E] Softmax DRAM write + host sort completely: TRISC computes
+// stable Softmax in L1 CB4 and hands directly to NCRISC RV32I in L1 SRAM to select
+// exact Top-8 (bf16_prob, expert_id) via 32-bit packed uint16 compares!
+// ============================================================================
+static void run_phase2j_fused_moe_router(IDevice* dev, const std::string& card_name, std::ofstream& csv) {
+    auto grid = dev->compute_with_storage_grid_size();
+    const uint32_t gx = static_cast<uint32_t>(grid.x);
+    const uint32_t gy = static_cast<uint32_t>(grid.y);
+    const uint32_t total_cores = gx * gy;
+
+    std::cout << "\n--- Phase 2J: Hybrid TRISC+RV32I Sparse MoE Top-8 Router (arXiv:2603.10026 / Mega-Gate) ["
+              << card_name << ", " << total_cores << " cores] ---\n";
+
+    struct ShapeCfg { const char* label; uint32_t M; uint32_t E; };
+    const ShapeCfg shapes[] = {
+        {"OLMoE/Mixtral-64E  M256  E64",   256,  64},
+        {"Qwen3-MoE-128E     M512  E128",  512, 128},
+        {"Qwen3-MoE-128E     M2048 E128", 2048, 128},
+        {"DeepSeek-V3-256E   M1024 E256", 1024, 256},
+    };
+    constexpr uint32_t TOPK_K = 8u;
+    constexpr uint32_t OUT_PAGE_BYTES = 1024u; // 32 tokens x 8 experts x 4 B
+
+    for (const auto& sc : shapes) {
+        const uint32_t Mt = sc.M / 32u;
+        const uint32_t Kt = sc.E / 32u;
+        const size_t nelem = static_cast<size_t>(sc.M) * sc.E;
+
+        std::mt19937 rng(900u + sc.M + sc.E);
+        std::normal_distribution<float> nd(0.0f, 1.5f);
+        std::vector<float> L(nelem);
+        for (float& v : L) v = nd(rng);
+
+        // Exact FP32 Softmax + Top-8 reference (tracking expert_id set & top-8 weights)
+        std::vector<std::array<uint32_t, TOPK_K>> ref_ids(sc.M);
+        std::vector<std::array<float, TOPK_K>>    ref_wts(sc.M);
+        auto compute_cpu_topk = [&](const std::vector<float>& probs_flat) {
+            std::vector<std::pair<float, uint32_t>> row(sc.E);
+            for (uint32_t r = 0; r < sc.M; ++r) {
+                for (uint32_t e = 0; e < sc.E; ++e) row[e] = {probs_flat[static_cast<size_t>(r) * sc.E + e], e};
+                std::partial_sort(row.begin(), row.begin() + TOPK_K, row.end(),
+                                  [](const auto& a, const auto& b) {
+                                      return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                                  });
+                for (uint32_t k = 0; k < TOPK_K; ++k) {
+                    ref_wts[r][k] = row[k].first;
+                    ref_ids[r][k] = row[k].second;
+                }
+            }
+        };
+        std::vector<float> ref_probs(nelem);
+        for (uint32_t r = 0; r < sc.M; ++r) {
+            float mx = -1e30f;
+            for (uint32_t e = 0; e < sc.E; ++e) mx = std::max(mx, L[static_cast<size_t>(r) * sc.E + e]);
+            double s = 0.0;
+            for (uint32_t e = 0; e < sc.E; ++e) {
+                float ex = std::exp(L[static_cast<size_t>(r) * sc.E + e] - mx);
+                ref_probs[static_cast<size_t>(r) * sc.E + e] = ex;
+                s += ex;
+            }
+            for (uint32_t e = 0; e < sc.E; ++e) ref_probs[static_cast<size_t>(r) * sc.E + e] /= static_cast<float>(s);
+        }
+        compute_cpu_topk(ref_probs);
+
+        MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+        std::vector<bfloat16> l_bf16(nelem);
+        for (size_t i = 0; i < nelem; ++i) l_bf16[i] = bfloat16(L[i]);
+        Tensor d_logits = to_dev_tile(dev, l_bf16, ttnn::SimpleShape({1, 1, sc.M, sc.E}), DataType::BFLOAT16, dram_cfg);
+        auto out_buf = CreateBuffer(InterleavedBufferConfig{
+            dev, static_cast<uint64_t>(Mt) * OUT_PAGE_BYTES, OUT_PAGE_BYTES, BufferType::DRAM});
+
+        // Unfused baseline: ttnn::softmax on device + readback full [M, E] probs + host Top-8 selection!
+        auto run_unfused = [&]() {
+            auto sm = ttnn::softmax(d_logits, -1, dram_cfg);
+            auto host_sm = read_dev_rows_f32(sm, sc.M, sc.E);
+            sm.deallocate(true);
+            std::vector<std::pair<float, uint32_t>> row(sc.E);
+            volatile uint32_t sink = 0;
+            for (uint32_t r = 0; r < sc.M; ++r) {
+                for (uint32_t e = 0; e < sc.E; ++e) row[e] = {host_sm[static_cast<size_t>(r) * sc.E + e], e};
+                std::partial_sort(row.begin(), row.begin() + TOPK_K, row.end(),
+                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                sink += row[0].second;
+            }
+            (void)sink;
+        };
+        run_unfused();
+        const int iters = 15;
+        auto t0 = Clock::now();
+        for (int it = 0; it < iters; ++it) run_unfused();
+        double unfused_us = us_since(t0) / iters;
+
+        // Build Hybrid TRISC+RV32I Sparse MoE Top-8 Router Program (6 contiguous CBs: CB0..CB5)
+        auto [nc, all_c, cg1, cg2, mt1, mt2] = split_work_to_cores(grid, Mt);
+        Program prog = CreateProgram();
+        const uint32_t tb = 2048u;
+        const uint32_t bf16_cb_tiles[5] = {2u * Kt, 1u, 2u, 2u * Kt, 2u * Kt};
+        for (uint32_t ci = 0; ci < 5u; ++ci) {
+            auto idx = static_cast<tt::CBIndex>(ci);
+            CreateCircularBuffer(prog, all_c,
+                CircularBufferConfig(bf16_cb_tiles[ci] * tb, {{idx, tt::DataFormat::Float16_b}}).set_page_size(idx, tb));
+        }
+        // CB5: NCRISC 2 x 1024 B ping-pong packed output buffer
+        CreateCircularBuffer(prog, all_c,
+            CircularBufferConfig(2u * OUT_PAGE_BYTES, {{tt::CBIndex::c_5, tt::DataFormat::RawUInt32}})
+                .set_page_size(tt::CBIndex::c_5, OUT_PAGE_BYTES));
+
+        auto r_id = CreateKernel(prog, "kernels/fused_moe_topk_router_reader.cpp", all_c,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        auto w_id = CreateKernel(prog, "kernels/fused_moe_topk_router_writer.cpp", all_c,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+        auto c_id = CreateKernel(prog, "kernels/fused_moe_topk_router_compute.cpp", all_c,
+            ComputeConfig{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
+
+        uint32_t moff = 0u;
+        for (uint32_t i = 0; i < nc; ++i) {
+            CoreCoord c{i / gy, i % gy};
+            uint32_t nm = cg1.contains(c) ? mt1 : mt2;
+            SetRuntimeArgs(prog, r_id, c, {d_logits.buffer()->address(), moff, nm, Kt});
+            SetRuntimeArgs(prog, c_id, c, {nm, Kt});
+            SetRuntimeArgs(prog, w_id, c, {out_buf->address(), moff, nm, Kt});
+            moff += nm;
+        }
+
+        auto& cq = dev->command_queue();
+        EnqueueProgram(cq, prog, false);
+        Finish(cq);
+
+        std::vector<uint32_t> packed_out(static_cast<size_t>(sc.M) * TOPK_K, 0u);
+        auto t1 = Clock::now();
+        for (int it = 0; it < iters; ++it) {
+            EnqueueProgram(cq, prog, false);
+            EnqueueReadBuffer(cq, out_buf, packed_out.data(), true);
+        }
+        double fused_e2e_us = us_since(t1) / iters;
+
+        auto t2 = Clock::now();
+        for (int it = 0; it < iters; ++it) EnqueueProgram(cq, prog, false);
+        Finish(cq);
+        double fused_dev_us = us_since(t2) / iters;
+
+        // Verify Top-1 exact agreement, Top-8 set recall, and weight PCC vs FP32 reference!
+        uint32_t top1_ok = 0u, top8_hits = 0u;
+        std::vector<float> flat_ref_w, flat_got_w;
+        flat_ref_w.reserve(static_cast<size_t>(sc.M) * TOPK_K);
+        flat_got_w.reserve(static_cast<size_t>(sc.M) * TOPK_K);
+        for (uint32_t r = 0; r < sc.M; ++r) {
+            const uint32_t* row_p = packed_out.data() + static_cast<size_t>(r) * TOPK_K;
+            if ((row_p[0] & 0xFFFFu) == ref_ids[r][0]) ++top1_ok;
+            for (uint32_t k = 0; k < TOPK_K; ++k) {
+                uint32_t eid = row_p[k] & 0xFFFFu;
+                uint16_t p16 = static_cast<uint16_t>(row_p[k] >> 16);
+                uint32_t fbits = static_cast<uint32_t>(p16) << 16;
+                float pf = 0.0f;
+                std::memcpy(&pf, &fbits, sizeof(float));
+                flat_ref_w.push_back(ref_wts[r][k]);
+                flat_got_w.push_back(pf);
+                for (uint32_t j = 0; j < TOPK_K; ++j) {
+                    if (ref_ids[r][j] == eid) { ++top8_hits; break; }
+                }
+            }
+        }
+        double top1_pct = 100.0 * top1_ok / sc.M;
+        double recall8  = 100.0 * top8_hits / (static_cast<double>(sc.M) * TOPK_K);
+        double pcc_w    = compute_pcc(flat_ref_w, flat_got_w);
+        double speedup_e2e = unfused_us / fused_e2e_us;
+        double speedup_dev = unfused_us / fused_dev_us;
+
+        std::cout << "  [" << std::setw(4) << card_name << " | " << std::setw(28) << sc.label
+                  << " | " << std::setw(3) << nc << "/" << total_cores << "c] "
+                  << "Unfused=" << std::fixed << std::setprecision(1) << std::setw(7) << unfused_us << " us"
+                  << " | Dev=" << std::setw(6) << fused_dev_us << " us (" << std::setprecision(2) << speedup_dev << "x)"
+                  << " | E2E=" << std::setprecision(1) << std::setw(6) << fused_e2e_us << " us (" << std::setprecision(2) << speedup_e2e << "x)"
+                  << " | Top1=" << std::setprecision(1) << top1_pct << "%"
+                  << " | R@8=" << recall8 << "%"
+                  << " | PCC_W=" << std::setprecision(6) << pcc_w << "\n";
+
+        csv << card_name << "," << sc.label << "," << sc.M << "," << sc.E << "," << nc << ","
+            << std::fixed << std::setprecision(2) << unfused_us << "," << fused_dev_us << "," << fused_e2e_us << ","
+            << std::setprecision(3) << speedup_dev << "," << speedup_e2e << ","
+            << std::setprecision(2) << top1_pct << "," << recall8 << ","
+            << std::setprecision(6) << pcc_w << "\n";
+
+        d_logits.deallocate(true);
+    }
+}
+
 int main(int argc, char** argv) {
     UmdProcessLock lock;
     std::string out_dir = "data";
@@ -1456,6 +1646,12 @@ int main(int argc, char** argv) {
     run_phase2i_fused_qknorm_rope(e150, "e150", csv2i);
     run_phase2i_fused_qknorm_rope(e75,  "e75",  csv2i);
     csv2i.close();
+
+    std::ofstream csv2j(out_dir + "/phase2j_fused_moe_router.csv");
+    csv2j << "card,shape_label,M,E,cores_used,unfused_us,fused_dev_us,fused_e2e_us,speedup_dev,speedup_e2e,top1_pct,recall8_pct,pcc_w\n";
+    run_phase2j_fused_moe_router(e150, "e150", csv2j);
+    run_phase2j_fused_moe_router(e75,  "e75",  csv2j);
+    csv2j.close();
 
     tt::tt_metal::detail::CloseDevices(devs);
     std::cout << "\n=== PHASE 2 COMPLETE ===\n";
