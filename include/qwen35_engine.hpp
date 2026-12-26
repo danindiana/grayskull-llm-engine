@@ -271,10 +271,9 @@ public:
         auto [nc_sw, crs_sw, cg1_sw, cg2_sw, nt1_sw, nt2_sw] = split_work_to_cores(grid, ffn_tiles);
         sw_num_cores_ = nc_sw;
         prog_swiglu_ = CreateProgram();
-        add_cb(prog_swiglu_, crs_sw, tt::CBIndex::c_0, 2);
-        add_cb(prog_swiglu_, crs_sw, tt::CBIndex::c_1, 2);
-        add_cb(prog_swiglu_, crs_sw, tt::CBIndex::c_2, 2);
-        add_cb(prog_swiglu_, crs_sw, tt::CBIndex::c_16, 2);
+        add_cb(prog_swiglu_, crs_sw, tt::CBIndex::c_0, 16);
+        add_cb(prog_swiglu_, crs_sw, tt::CBIndex::c_1, 16);
+        add_cb(prog_swiglu_, crs_sw, tt::CBIndex::c_2, 16);
         kh_sw_r_ = CreateKernel(prog_swiglu_, std::filesystem::absolute("kernels/fused_swiglu_reader.cpp").string(), crs_sw,
             DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
         kh_sw_w_ = CreateKernel(prog_swiglu_, std::filesystem::absolute("kernels/fused_swiglu_writer.cpp").string(), crs_sw,
@@ -759,9 +758,9 @@ public:
                 uint32_t u_addr = up.buffer()->address();
                 uint32_t m_addr = s_ffn_mid->buffer()->address();
                 for (uint32_t ci = 0; ci < sw_num_cores_; ++ci) {
-                    SetRuntimeArgs(prog_swiglu_, kh_sw_r_, sw_cores_[ci], {g_addr, u_addr, sw_tile_off_[ci], sw_tile_cnt_[ci]});
+                    SetRuntimeArgs(prog_swiglu_, kh_sw_r_, sw_cores_[ci], {g_addr, sw_tile_off_[ci], sw_tile_cnt_[ci]});
                     SetRuntimeArgs(prog_swiglu_, kh_sw_c_, sw_cores_[ci], {sw_tile_cnt_[ci]});
-                    SetRuntimeArgs(prog_swiglu_, kh_sw_w_, sw_cores_[ci], {m_addr, sw_tile_off_[ci], sw_tile_cnt_[ci]});
+                    SetRuntimeArgs(prog_swiglu_, kh_sw_w_, sw_cores_[ci], {u_addr, m_addr, sw_tile_off_[ci], sw_tile_cnt_[ci]});
                 }
                 EnqueueProgram(dev->command_queue(), prog_swiglu_, false);
                 ffn_out = run_linear(*s_ffn_mid, lw.w_down, FFN, D, weight_dt);

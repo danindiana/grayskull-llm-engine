@@ -1,25 +1,19 @@
 // ============================================================================
-// Custom Bare-Metal RISC-V Tensix Kernel: Direct TILE-Layout BF16 Row ArgMax
+// Custom Bare-Metal RISC-V Tensix Kernel v2: 32-Bit Packed TILE BF16 ArgMax
 //
 // Runs across ALL 108 cores (e150) or 88 cores (e75) directly on TILE-layout
 // BF16 logits [1, 1, 32, V] in DRAM — ZERO untilize pass, ZERO soft-float!
 //
-// Exploits IEEE-754 BF16 monotonic integer ordering on RV32IM:
-//   int32_t key(uint16_t b):
-//     if (b & 0x8000) return -(int32_t)(b & 0x7FFF);   // negative BF16
-//     else            return  (int32_t)(b & 0x7FFF);   // positive BF16
-//
-// For each row r in [0, num_rows) (with num_rows <= 16, living purely in
-// Face 0 [rows 0..15, cols 0..15] and Face 1 [rows 0..15, cols 16..31]),
-// each core scans its assigned column tiles and writes ONE 8-byte (key, col)
-// pair per row to a tiny DRAM reduction buffer (~7 KiB total vs 9.72 MB!).
+// v2 Improvements:
+//   - Hardened bounds clamp: num_rows clamped to 16 (prevents RV32 stack smash!)
+//   - 32-bit aligned L1 word loads (2 BF16 logits per load -> 2x fewer L1 loads!)
+//   - Strict NaN immunity (mag > 0x7F80 mapped to -INT32_MAX) & -0.0 normalization
 // ============================================================================
 #include <stdint.h>
 #include "dataflow_api.h"
 
-static inline int32_t bf16_order_key(uint16_t b) {
-    // Handle -0.0 and negative numbers monotonically; NaN mapped to -INT32_MAX
-    uint16_t mag = b & 0x7FFFu;
+static FORCE_INLINE int32_t bf16_order_key(uint32_t b) {
+    uint32_t mag = b & 0x7FFFu;
     if (mag > 0x7F80u) return -2147483647; // NaN
     return (b & 0x8000u) ? -static_cast<int32_t>(mag) : static_cast<int32_t>(mag);
 }
@@ -29,9 +23,11 @@ void kernel_main() {
     const uint32_t out_addr    = get_arg_val<uint32_t>(1);
     const uint32_t start_tile  = get_arg_val<uint32_t>(2);
     const uint32_t num_tiles   = get_arg_val<uint32_t>(3);
-    const uint32_t num_rows    = get_arg_val<uint32_t>(4); // active rows S (1..16)
+    uint32_t       num_rows    = get_arg_val<uint32_t>(4); // active rows S (1..16)
     const uint32_t core_idx    = get_arg_val<uint32_t>(5);
     const uint32_t col_offset  = get_arg_val<uint32_t>(6); // base vocab offset for this chunk
+
+    if (num_rows > 16u) num_rows = 16u; // Adversarial bounds safety clamp!
 
     constexpr uint32_t cb_in  = tt::CBIndex::c_0;
     constexpr uint32_t cb_out = tt::CBIndex::c_1;
@@ -56,7 +52,6 @@ void kernel_main() {
     }
 
     const uint32_t l1_in = get_write_ptr(cb_in);
-    volatile tt_l1_ptr uint16_t* tile_u16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l1_in);
 
     // Double-buffer DRAM reads for latency hiding
     const uint32_t l1_buf[2] = {l1_in, l1_in + tile_bytes};
@@ -67,35 +62,39 @@ void kernel_main() {
     for (uint32_t i = 0; i < num_tiles; ++i) {
         uint32_t cur = i & 1u;
         uint32_t nxt = cur ^ 1u;
-        // Wait for current tile, issue prefetch for next tile
         noc_async_read_barrier();
         if (i + 1 < num_tiles) {
             noc_async_read_tile(start_tile + i + 1, s_in, l1_buf[nxt]);
         }
 
         const uint32_t base_col = col_offset + (start_tile + i) * 32u;
-        volatile tt_l1_ptr uint16_t* p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l1_buf[cur]);
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(l1_buf[cur]);
 
         for (uint32_t r = 0; r < num_rows; ++r) {
-            int32_t bk = best_key[r];
+            int32_t bk  = best_key[r];
             uint32_t bc = best_col[r];
-            // Face 0: rows 0..15, cols 0..15 -> offset r*16 + c
-            uint32_t f0 = r * 16u;
-            for (uint32_t c = 0; c < 16u; ++c) {
-                int32_t k = bf16_order_key(p[f0 + c]);
-                if (k > bk) { bk = k; bc = base_col + c; }
+            // Face 0: rows 0..15, cols 0..15 -> 8 x uint32 words per row
+            const uint32_t f0 = r * 8u;
+            for (uint32_t c2 = 0; c2 < 8u; ++c2) {
+                uint32_t w = p32[f0 + c2];
+                int32_t k0 = bf16_order_key(w & 0xFFFFu);
+                if (k0 > bk) { bk = k0; bc = base_col + (c2 << 1); }
+                int32_t k1 = bf16_order_key(w >> 16);
+                if (k1 > bk) { bk = k1; bc = base_col + (c2 << 1) + 1u; }
             }
-            // Face 1: rows 0..15, cols 16..31 -> offset 256 + r*16 + c
-            uint32_t f1 = 256u + r * 16u;
-            for (uint32_t c = 0; c < 16u; ++c) {
-                int32_t k = bf16_order_key(p[f1 + c]);
-                if (k > bk) { bk = k; bc = base_col + 16u + c; }
+            // Face 1: rows 0..15, cols 16..31 -> offset 128 u32 words + r*8
+            const uint32_t f1 = 128u + r * 8u;
+            for (uint32_t c2 = 0; c2 < 8u; ++c2) {
+                uint32_t w = p32[f1 + c2];
+                int32_t k0 = bf16_order_key(w & 0xFFFFu);
+                if (k0 > bk) { bk = k0; bc = base_col + 16u + (c2 << 1); }
+                int32_t k1 = bf16_order_key(w >> 16);
+                if (k1 > bk) { bk = k1; bc = base_col + 16u + (c2 << 1) + 1u; }
             }
             best_key[r] = bk;
             best_col[r] = bc;
         }
     }
-    (void)tile_u16;
 
     // Pack 128-byte per-core summary into L1 and write to DRAM page `core_idx`
     uint32_t l1_out = get_write_ptr(cb_out);
