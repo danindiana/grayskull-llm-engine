@@ -1927,6 +1927,174 @@ static void run_phase2l_fused_mhc_sinkhorn(IDevice* dev, const std::string& card
     }
 }
 
+// ============================================================================
+// PHASE 2M: IO-Aware Stabilized Log-Domain FlashSinkhorn (arXiv:2602.03067)
+//   Streams Q_I [32, D] against L1-cached K^T [D, M] + key bias B [1, M],
+//   computing exact stabilized f_hat_I = -eps * LSE_row((Q_I @ K^T)/eps + B)
+//   with ZERO O(N*M) DRAM score/cost matrix materialization!
+// ============================================================================
+static void run_phase2m_flash_sinkhorn(IDevice* dev, const std::string& card_name, std::ofstream& csv) {
+    std::cout << "\n--- Phase 2M: IO-Aware Stabilized Log-Domain FlashSinkhorn (" << card_name << ") ---\n";
+    auto grid = dev->compute_with_storage_grid_size();
+    const uint32_t gy = grid.y;
+    const uint32_t total_cores = grid.x * grid.y;
+
+    struct Shape { std::string label; uint32_t N; uint32_t M; uint32_t D; };
+    std::vector<Shape> shapes = {
+        {"OT_N512_M256_D64",    512,  256, 64},
+        {"OT_N1024_M512_D64",  1024,  512, 64},
+        {"OT_N2048_M512_D64",  2048,  512, 64},
+        {"OT_N2048_M512_D128", 2048,  512, 128},
+    };
+
+    constexpr float EPS = 0.25f;
+    const float inv_eps = 1.0f / EPS;
+    const float neg_eps = -EPS;
+    const uint32_t inv_eps_bits = std::bit_cast<uint32_t>(inv_eps);
+    const uint32_t neg_eps_bits = std::bit_cast<uint32_t>(neg_eps);
+
+    for (const auto& sc : shapes) {
+        const uint32_t N = sc.N, M = sc.M, D = sc.D;
+        const uint32_t Nt = N / 32u, Mt = M / 32u, Kt = D / 32u;
+
+        std::mt19937 rng(260203067u + N + M + D);
+        std::normal_distribution<float> nd(0.0f, 1.0f / std::sqrt(static_cast<float>(D)));
+        std::vector<float> Q(static_cast<size_t>(N) * D), K(static_cast<size_t>(M) * D), Bvec(M);
+        for (float& v : Q) v = nd(rng);
+        for (float& v : K) v = nd(rng);
+        for (uint32_t j = 0; j < M; ++j) Bvec[j] = 0.2f * std::sin(static_cast<float>(j) * 0.13f) - std::log(static_cast<float>(M));
+
+        // Exact FP64 stabilized log-domain Sinkhorn dual potential reference:
+        // f_hat[i] = -eps * (max_j S[i,j] + log(sum_j exp(S[i,j] - max_j S[i,j])))
+        std::vector<float> ref_f(N, 0.0f);
+        for (uint32_t i = 0; i < N; ++i) {
+            std::vector<double> scores(M);
+            double mx = -1e30;
+            for (uint32_t j = 0; j < M; ++j) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    dot += static_cast<double>(Q[static_cast<size_t>(i) * D + d])
+                         * static_cast<double>(K[static_cast<size_t>(j) * D + d]);
+                }
+                double s = dot * static_cast<double>(inv_eps) + static_cast<double>(Bvec[j]);
+                scores[j] = s;
+                if (s > mx) mx = s;
+            }
+            double sum_e = 0.0;
+            for (uint32_t j = 0; j < M; ++j) sum_e += std::exp(scores[j] - mx);
+            ref_f[i] = static_cast<float>(-static_cast<double>(EPS) * (mx + std::log(sum_e)));
+        }
+
+        // Pack Q [N, D], K^T [D, M], Bias [32, M] (row-broadcast), and Bias_full [N, M] for unfused DRAM baseline
+        std::vector<bfloat16> q_bf16(static_cast<size_t>(N) * D), kt_bf16(static_cast<size_t>(D) * M);
+        std::vector<bfloat16> b_row_bf16(32u * M), b_full_bf16(static_cast<size_t>(N) * M);
+        for (size_t i = 0; i < q_bf16.size(); ++i) q_bf16[i] = bfloat16(Q[i]);
+        for (uint32_t j = 0; j < M; ++j)
+            for (uint32_t d = 0; d < D; ++d)
+                kt_bf16[static_cast<size_t>(d) * M + j] = bfloat16(K[static_cast<size_t>(j) * D + d]);
+        for (uint32_t r = 0; r < 32u; ++r)
+            for (uint32_t j = 0; j < M; ++j)
+                b_row_bf16[static_cast<size_t>(r) * M + j] = bfloat16(Bvec[j]);
+        for (uint32_t r = 0; r < N; ++r)
+            for (uint32_t j = 0; j < M; ++j)
+                b_full_bf16[static_cast<size_t>(r) * M + j] = bfloat16(Bvec[j]);
+
+        MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+        Tensor d_q     = to_dev_tile(dev, q_bf16,      ttnn::SimpleShape({1, 1, N, D}),   DataType::BFLOAT16, dram_cfg);
+        Tensor d_kt    = to_dev_tile(dev, kt_bf16,     ttnn::SimpleShape({1, 1, D, M}),   DataType::BFLOAT16, dram_cfg);
+        Tensor d_bias  = to_dev_tile(dev, b_row_bf16,  ttnn::SimpleShape({1, 1, 32u, M}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_bfull = to_dev_tile(dev, b_full_bf16, ttnn::SimpleShape({1, 1, N, M}),   DataType::BFLOAT16, dram_cfg);
+        Tensor d_out   = to_dev_tile(dev, std::vector<bfloat16>(static_cast<size_t>(N) * 32u, bfloat16(0.0f)),
+                                     ttnn::SimpleShape({1, 1, N, 32u}), DataType::BFLOAT16, dram_cfg);
+
+        // Unfused TTNN baseline (materializes full N x M score & exp matrices in DRAM!)
+        auto run_unfused = [&]() {
+            Tensor qk  = ttnn::matmul(d_q, d_kt, false, false, dram_cfg, DataType::BFLOAT16);
+            Tensor sc  = ttnn::multiply(qk, inv_eps, std::nullopt, dram_cfg); qk.deallocate(true);
+            Tensor sb  = ttnn::add(sc, d_bfull, DataType::BFLOAT16, dram_cfg); sc.deallocate(true);
+            Tensor mx  = ttnn::max(sb, -1, true, dram_cfg);
+            Tensor sh  = ttnn::subtract(sb, mx, DataType::BFLOAT16, dram_cfg); sb.deallocate(true);
+            Tensor ex  = ttnn::exp(sh, false, dram_cfg); sh.deallocate(true);
+            Tensor sm  = ttnn::sum(ex, -1, true, dram_cfg); ex.deallocate(true);
+            Tensor lg  = ttnn::log(sm, dram_cfg); sm.deallocate(true);
+            Tensor lse = ttnn::add(mx, lg, DataType::BFLOAT16, dram_cfg); mx.deallocate(true); lg.deallocate(true);
+            Tensor fh  = ttnn::multiply(lse, neg_eps, std::nullopt, dram_cfg); lse.deallocate(true);
+            fh.deallocate(true);
+        };
+        run_unfused();
+        Finish(dev->command_queue());
+        const int iters = 15;
+        auto t0 = Clock::now();
+        for (int it = 0; it < iters; ++it) run_unfused();
+        Finish(dev->command_queue());
+        double unfused_us = us_since(t0) / iters;
+        d_bfull.deallocate(true);
+
+        // Build Single-Pass IO-Aware FlashSinkhorn Program (8 contiguous CBs CB0..CB7)
+        auto [nc, all_c, cg1, cg2, nt1, nt2] = split_work_to_cores(grid, Nt);
+        Program prog = CreateProgram();
+        const uint32_t tb = 2048u;
+        const uint32_t cb_tiles[8] = {2u * Kt, Kt * Mt, Mt, 1u, Mt, 2u, Mt, 2u};
+        for (uint32_t ci = 0; ci < 8u; ++ci) {
+            auto idx = static_cast<tt::CBIndex>(ci);
+            CreateCircularBuffer(prog, all_c,
+                CircularBufferConfig(cb_tiles[ci] * tb, {{idx, tt::DataFormat::Float16_b}}).set_page_size(idx, tb));
+        }
+
+        auto r_id = CreateKernel(prog, "kernels/fused_flash_sinkhorn_reader.cpp", all_c,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        auto w_id = CreateKernel(prog, "kernels/fused_flash_sinkhorn_writer.cpp", all_c,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+        auto c_id = CreateKernel(prog, "kernels/fused_flash_sinkhorn_compute.cpp", all_c,
+            ComputeConfig{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
+
+        uint32_t nt_off = 0u;
+        for (uint32_t i = 0; i < nc; ++i) {
+            CoreCoord c{i / gy, i % gy};
+            uint32_t nnt = cg1.contains(c) ? nt1 : nt2;
+            SetRuntimeArgs(prog, r_id, c, {d_q.buffer()->address(), d_kt.buffer()->address(), nt_off, nnt, Kt, Mt});
+            SetRuntimeArgs(prog, w_id, c, {d_bias.buffer()->address(), d_out.buffer()->address(), nt_off, nnt, Mt});
+            SetRuntimeArgs(prog, c_id, c, {nnt, Kt, Mt, inv_eps_bits, neg_eps_bits});
+            nt_off += nnt;
+        }
+
+        EnqueueProgram(dev->command_queue(), prog, true);
+        auto got_tile = read_dev_rows_f32(d_out, N, 32u);
+        std::vector<float> got_f(N);
+        double max_abs_err = 0.0;
+        for (uint32_t i = 0; i < N; ++i) {
+            got_f[i] = got_tile[static_cast<size_t>(i) * 32u]; // col 0 holds row-reduced dual potential!
+            max_abs_err = std::max(max_abs_err, std::abs(static_cast<double>(got_f[i]) - static_cast<double>(ref_f[i])));
+        }
+        double pcc = compute_pcc(ref_f, got_f);
+
+        auto t1 = Clock::now();
+        for (int it = 0; it < iters; ++it) EnqueueProgram(dev->command_queue(), prog, false);
+        Finish(dev->command_queue());
+        double fused_us = us_since(t1) / iters;
+
+        double speedup = unfused_us / fused_us;
+        // 2*N*M*D MatMul FLOPs + 5*N*M LSE ops
+        double gflops = ((2.0 * N * M * D + 5.0 * N * M) / (fused_us * 1e3));
+
+        std::cout << "  [" << std::setw(4) << card_name << " | " << std::setw(20) << sc.label
+                  << " | " << std::setw(3) << nc << "/" << total_cores << "c] "
+                  << "Unfused=" << std::fixed << std::setprecision(1) << std::setw(7) << unfused_us << " us"
+                  << " | FlashL1=" << std::setw(6) << fused_us << " us"
+                  << " | Speedup=" << std::setprecision(2) << speedup << "x"
+                  << " | " << std::setprecision(0) << gflops << " GF/s"
+                  << " | MaxErr=" << std::setprecision(4) << max_abs_err
+                  << " | PCC=" << std::setprecision(6) << pcc << "\n";
+
+        csv << card_name << "," << sc.label << "," << N << "," << M << "," << D << "," << nc << ","
+            << std::fixed << std::setprecision(2) << unfused_us << "," << fused_us << ","
+            << std::setprecision(3) << speedup << "," << std::setprecision(1) << gflops << ","
+            << std::setprecision(5) << max_abs_err << "," << std::setprecision(6) << pcc << "\n";
+
+        d_q.deallocate(true); d_kt.deallocate(true); d_bias.deallocate(true); d_out.deallocate(true);
+    }
+}
+
 int main(int argc, char** argv) {
     UmdProcessLock lock;
     std::string out_dir = "data";
@@ -2013,6 +2181,12 @@ int main(int argc, char** argv) {
     run_phase2l_fused_mhc_sinkhorn(e150, "e150", csv2l);
     run_phase2l_fused_mhc_sinkhorn(e75,  "e75",  csv2l);
     csv2l.close();
+
+    std::ofstream csv2m(out_dir + "/phase2m_flash_sinkhorn.csv");
+    csv2m << "card,shape_label,N,M,D,cores_used,unfused_us,flash_l1_us,speedup,gflops,max_abs_err,pcc_vs_fp64\n";
+    run_phase2m_flash_sinkhorn(e150, "e150", csv2m);
+    run_phase2m_flash_sinkhorn(e75,  "e75",  csv2m);
+    csv2m.close();
 
     tt::tt_metal::detail::CloseDevices(devs);
     std::cout << "\n=== PHASE 2 COMPLETE ===\n";
