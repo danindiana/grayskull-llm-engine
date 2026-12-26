@@ -1201,6 +1201,193 @@ static void run_phase2h_fused_mamba2_ssd(IDevice* dev, const std::string& card_n
     }
 }
 
+// ============================================================================
+// PHASE 2I: Single-Pass Fused L1 QK-RMSNorm + RoPE (Qwen3 / DeepSeek-V3 / FlashMLA)
+// Refactors RedFuser (arXiv:2603.10026) & FlashMLA QK-Norm+RoPE SRAM Fusion.
+// Eliminates rotate_half DRAM round-trip & RV32I sign-XOR loops by fusing all 9 ops
+// (RMSNorm + zero-copy cross-half RoPE) inside L1 SRAM across 9 contiguous CBs!
+// ============================================================================
+static void run_phase2i_fused_qknorm_rope(IDevice* dev, const std::string& card_name, std::ofstream& csv) {
+    auto grid = dev->compute_with_storage_grid_size();
+    const uint32_t gx = static_cast<uint32_t>(grid.x);
+    const uint32_t gy = static_cast<uint32_t>(grid.y);
+    const uint32_t total_cores = gx * gy;
+
+    std::cout << "\n--- Phase 2I: Fused L1 QK-RMSNorm + RoPE (arXiv:2603.10026 / FlashMLA) ["
+              << card_name << ", " << total_cores << " cores] ---\n";
+
+    struct ShapeCfg { const char* label; uint32_t M; uint32_t D; uint32_t seq_S; };
+    const ShapeCfg shapes[] = {
+        {"Qwen3-0.6B QK 16H S64 D64",   1024,  64,  64},
+        {"Qwen3-8B QK 32H S128 D128",   4096, 128, 128},
+        {"Qwen3-8B QK 32H S256 D128",   8192, 128, 256},
+        {"DeepSeek-MLA 16H S256 D256",  4096, 256, 256},
+    };
+
+    const float eps = 1e-6f;
+    const uint32_t eps_bits = std::bit_cast<uint32_t>(eps);
+
+    for (const auto& sc : shapes) {
+        const uint32_t Mt = sc.M / 32u;
+        const uint32_t Kt = sc.D / 32u;
+        const uint32_t cos_mod_mt = sc.seq_S / 32u;
+        const size_t nelem = static_cast<size_t>(sc.M) * sc.D;
+        const size_t cos_elem = static_cast<size_t>(sc.seq_S) * sc.D;
+
+        std::mt19937 rng(700u + sc.M + sc.D);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> X(nelem), G(sc.D), Cos(cos_elem), Sin(cos_elem), ref_out(nelem);
+        for (float& v : X) v = nd(rng);
+        for (uint32_t c = 0; c < sc.D; ++c) G[c] = 0.85f + 0.30f * std::sin(static_cast<float>(c) * 0.13f);
+        for (uint32_t s = 0; s < sc.seq_S; ++s) {
+            for (uint32_t c = 0; c < sc.D / 2u; ++c) {
+                double freq = 1.0 / std::pow(10000.0, (2.0 * c) / static_cast<double>(sc.D));
+                double ang  = static_cast<double>(s) * freq;
+                float cv = static_cast<float>(std::cos(ang));
+                float sv = static_cast<float>(std::sin(ang));
+                Cos[static_cast<size_t>(s) * sc.D + c]              = cv;
+                Cos[static_cast<size_t>(s) * sc.D + c + sc.D / 2u]  = cv;
+                Sin[static_cast<size_t>(s) * sc.D + c]              = sv;
+                Sin[static_cast<size_t>(s) * sc.D + c + sc.D / 2u]  = sv;
+            }
+        }
+        // Exact FP32 reference: RMSNorm(X, G, eps) -> RoPE(X_norm, Cos, Sin)
+        std::vector<float> xn(sc.D);
+        for (uint32_t r = 0; r < sc.M; ++r) {
+            const float* xr = X.data() + static_cast<size_t>(r) * sc.D;
+            double sq = 0.0;
+            for (uint32_t c = 0; c < sc.D; ++c) sq += static_cast<double>(xr[c]) * xr[c];
+            float inv = static_cast<float>(1.0 / std::sqrt(sq / sc.D + eps));
+            for (uint32_t c = 0; c < sc.D; ++c) xn[c] = xr[c] * inv * G[c];
+            const uint32_t sr = r % sc.seq_S;
+            const float* cr = Cos.data() + static_cast<size_t>(sr) * sc.D;
+            const float* srp = Sin.data() + static_cast<size_t>(sr) * sc.D;
+            float* orow = ref_out.data() + static_cast<size_t>(r) * sc.D;
+            const uint32_t h = sc.D / 2u;
+            for (uint32_t c = 0; c < h; ++c) {
+                orow[c]     = xn[c] * cr[c] - xn[c + h] * srp[c];
+                orow[c + h] = xn[c + h] * cr[c + h] + xn[c] * srp[c + h];
+            }
+        }
+
+        // Tile-replicated gamma [32, D] and full-M Cos/Sin for unfused baseline
+        std::vector<float> G_tile(32u * sc.D, 0.0f);
+        for (uint32_t r = 0; r < 32u; ++r)
+            for (uint32_t c = 0; c < sc.D; ++c) G_tile[r * sc.D + c] = G[c];
+
+        std::vector<float> Cos_full(nelem), Sin_full(nelem), X_rot_dummy(nelem, 0.0f);
+        for (uint32_t r = 0; r < sc.M; ++r) {
+            const uint32_t sr = r % sc.seq_S;
+            std::memcpy(Cos_full.data() + static_cast<size_t>(r) * sc.D,
+                        Cos.data() + static_cast<size_t>(sr) * sc.D, sc.D * sizeof(float));
+            std::memcpy(Sin_full.data() + static_cast<size_t>(r) * sc.D,
+                        Sin.data() + static_cast<size_t>(sr) * sc.D, sc.D * sizeof(float));
+        }
+
+        MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+        auto mk_dev = [&](const std::vector<float>& vals, uint32_t R, uint32_t C) {
+            std::vector<bfloat16> bv(vals.size());
+            for (size_t i = 0; i < vals.size(); ++i) bv[i] = bfloat16(vals[i]);
+            return to_dev_tile(dev, bv, ttnn::SimpleShape({1, 1, R, C}), DataType::BFLOAT16, dram_cfg);
+        };
+        std::vector<uint16_t> g_u16(sc.D);
+        for (uint32_t c = 0; c < sc.D; ++c) g_u16[c] = bfloat16(G[c]).to_uint16();
+
+        Tensor d_x        = mk_dev(X, sc.M, sc.D);
+        Tensor d_g        = mk_dev(G_tile, 32u, sc.D);
+        Tensor d_cos_s    = mk_dev(Cos, sc.seq_S, sc.D);
+        Tensor d_sin_s    = mk_dev(Sin, sc.seq_S, sc.D);
+        Tensor d_cos_full = mk_dev(Cos_full, sc.M, sc.D);
+        Tensor d_sin_full = mk_dev(Sin_full, sc.M, sc.D);
+        Tensor d_out      = mk_dev(std::vector<float>(nelem, 0.0f), sc.M, sc.D);
+        Tensor d_g_rm     = to_dev_rm_norm(dev, g_u16.data(), sc.D);
+        auto ccfg = ttnn::GrayskullComputeKernelConfig{
+            .math_fidelity = MathFidelity::HiFi4, .math_approx_mode = false};
+        Synchronize(dev);
+
+        // Unfused TTNN baseline: rms_norm + 2 muls + neg + add (even EXCLUDING rotate_half slice/concat!)
+        auto run_unfused = [&]() {
+            auto xn_t = ttnn::rms_norm(d_x, eps, d_g_rm, std::nullopt, std::nullopt, dram_cfg, std::nullopt, ccfg);
+            auto t1   = ttnn::multiply(xn_t, d_cos_full, DataType::BFLOAT16, dram_cfg);
+            auto t2   = ttnn::neg(xn_t, dram_cfg);
+            auto t3   = ttnn::multiply(t2, d_sin_full, DataType::BFLOAT16, dram_cfg);
+            auto t4   = ttnn::add(t1, t3, DataType::BFLOAT16, dram_cfg);
+            xn_t.deallocate(true); t1.deallocate(true); t2.deallocate(true);
+            t3.deallocate(true); t4.deallocate(true);
+        };
+        run_unfused();
+        Finish(dev->command_queue());
+        const int iters = 20;
+        auto t0 = Clock::now();
+        for (int it = 0; it < iters; ++it) run_unfused();
+        Finish(dev->command_queue());
+        double unfused_us = us_since(t0) / iters;
+
+        // Build Custom Fused L1 QK-RMSNorm + RoPE Program (9 contiguous CBs: CB0..CB8)
+        auto [nc, all_c, cg1, cg2, mt1, mt2] = split_work_to_cores(grid, Mt);
+        Program prog = CreateProgram();
+        const uint32_t tb = 2048u;
+        const uint32_t cb_tiles[9] = {2u * Kt, 2u * Kt, 2u * Kt, Kt, 1u, 2u * Kt, 2u, 2u * Kt, 2u * Kt};
+        for (uint32_t ci = 0; ci < 9u; ++ci) {
+            auto idx = static_cast<tt::CBIndex>(ci);
+            CreateCircularBuffer(prog, all_c,
+                CircularBufferConfig(cb_tiles[ci] * tb, {{idx, tt::DataFormat::Float16_b}}).set_page_size(idx, tb));
+        }
+
+        auto r_id = CreateKernel(prog, "kernels/fused_qknorm_rope_reader.cpp", all_c,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        auto w_id = CreateKernel(prog, "kernels/fused_qknorm_rope_writer.cpp", all_c,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+        auto c_id = CreateKernel(prog, "kernels/fused_qknorm_rope_compute.cpp", all_c,
+            ComputeConfig{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
+
+        const uint16_t inv_d_bf16 = bfloat16(1.0f / static_cast<float>(sc.D)).to_uint16();
+        const uint32_t inv_d_packed = (static_cast<uint32_t>(inv_d_bf16) << 16) | inv_d_bf16;
+
+        uint32_t moff = 0;
+        for (uint32_t i = 0; i < nc; ++i) {
+            CoreCoord c{i / gy, i % gy};
+            uint32_t nm = cg1.contains(c) ? mt1 : mt2;
+            uint32_t start_cos_m = moff % cos_mod_mt;
+            SetRuntimeArgs(prog, r_id, c, {d_x.buffer()->address(), d_cos_s.buffer()->address(),
+                                           d_g.buffer()->address(), moff, nm, Kt, cos_mod_mt, start_cos_m, inv_d_packed});
+            SetRuntimeArgs(prog, w_id, c, {d_sin_s.buffer()->address(), d_out.buffer()->address(),
+                                           moff, nm, Kt, cos_mod_mt, start_cos_m});
+            SetRuntimeArgs(prog, c_id, c, {nm, Kt, eps_bits});
+            moff += nm;
+        }
+
+        EnqueueProgram(dev->command_queue(), prog, true);
+        auto got = read_dev_rows_f32(d_out, sc.M, sc.D);
+        double pcc = compute_pcc(ref_out, got);
+
+        auto t1 = Clock::now();
+        for (int it = 0; it < iters; ++it) EnqueueProgram(dev->command_queue(), prog, false);
+        Finish(dev->command_queue());
+        double fused_us = us_since(t1) / iters;
+
+        // Effective DRAM bytes: read X + Cos + Sin + write Out = 8 bytes/elem (Gamma/Scaler amortized)
+        double bw_gbs = (8.0 * nelem / 1e9) / (fused_us / 1e6);
+        double speedup = unfused_us / fused_us;
+
+        std::cout << "  [" << std::setw(4) << card_name << " | " << std::setw(28) << sc.label
+                  << " | " << std::setw(3) << nc << "/" << total_cores << "c] "
+                  << "Unfused=" << std::fixed << std::setprecision(1) << std::setw(7) << unfused_us << " us"
+                  << " | FusedL1=" << std::setw(7) << fused_us << " us"
+                  << " | Speedup=" << std::setprecision(2) << speedup << "x"
+                  << " | BW=" << std::setprecision(1) << bw_gbs << " GB/s"
+                  << " | PCC=" << std::setprecision(6) << pcc << "\n";
+
+        csv << card_name << "," << sc.label << "," << sc.M << "," << sc.D << "," << sc.seq_S << ","
+            << nc << "," << std::fixed << std::setprecision(2) << unfused_us << "," << fused_us << ","
+            << std::setprecision(3) << speedup << "," << std::setprecision(1) << bw_gbs << ","
+            << std::setprecision(6) << pcc << "\n";
+
+        d_x.deallocate(true); d_g.deallocate(true); d_cos_s.deallocate(true); d_sin_s.deallocate(true);
+        d_cos_full.deallocate(true); d_sin_full.deallocate(true); d_out.deallocate(true); d_g_rm.deallocate(true);
+    }
+}
+
 int main(int argc, char** argv) {
     UmdProcessLock lock;
     std::string out_dir = "data";
@@ -1263,6 +1450,12 @@ int main(int argc, char** argv) {
     run_phase2h_fused_mamba2_ssd(e150, "e150", csv2h);
     run_phase2h_fused_mamba2_ssd(e75,  "e75",  csv2h);
     csv2h.close();
+
+    std::ofstream csv2i(out_dir + "/phase2i_fused_qknorm_rope.csv");
+    csv2i << "card,shape_label,M,D,seq_S,cores_used,unfused_us,fused_l1_us,speedup,fused_bw_gbs,pcc_vs_fp32\n";
+    run_phase2i_fused_qknorm_rope(e150, "e150", csv2i);
+    run_phase2i_fused_qknorm_rope(e75,  "e75",  csv2i);
+    csv2i.close();
 
     tt::tt_metal::detail::CloseDevices(devs);
     std::cout << "\n=== PHASE 2 COMPLETE ===\n";
