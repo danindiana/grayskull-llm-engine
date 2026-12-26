@@ -21,7 +21,9 @@ void kernel_main() {
     const uint32_t qh        = get_arg_val<uint32_t>(6); // assigned Q head (0..n_q-1)
 
     const uint32_t tile_bytes = 2048;
+    if (n_kv == 0u || n_q < n_kv || hd < 32u || S > 32u) return;
     const uint32_t gqa        = n_q / n_kv;
+    if (gqa == 0u || S * gqa > 32u) return;
     const uint32_t kvh        = qh / gqa;
     const uint32_t gh         = qh % gqa;
     const uint32_t hd_tiles   = hd / 32u;
