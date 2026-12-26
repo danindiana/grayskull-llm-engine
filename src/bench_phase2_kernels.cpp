@@ -571,6 +571,135 @@ static void run_phase2d_fused_rmsnorm_gated(IDevice* dev, const std::string& car
     }
 }
 
+static void run_phase2e_fused_selective_plif(IDevice* dev, const std::string& card_name, std::ofstream& csv) {
+    std::cout << "\n[Phase 2E] Custom RISC-V Fused L1 SelectivePLIF (NeuronSpark SSM, arXiv:2603.16148) on "
+              << card_name << "...\n";
+
+    auto grid = dev->compute_with_storage_grid_size();
+    uint32_t total_cores = grid.x * grid.y;
+    MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+
+    std::string k_reader  = std::filesystem::absolute("kernels/fused_selective_plif_reader.cpp").string();
+    std::string k_compute = std::filesystem::absolute("kernels/fused_selective_plif_compute.cpp").string();
+    std::string k_writer  = std::filesystem::absolute("kernels/fused_selective_plif_writer.cpp").string();
+
+    struct ShapeCase { std::string label; uint32_t M; uint32_t D; };
+    std::vector<ShapeCase> cases = {
+        {"NeuronSpark-1B_Decode_32x2048",    32, 2048},
+        {"NeuronSpark-1B_Prefill_256x2048", 256, 2048},
+        {"NeuronSpark-1B_Batch_512x2048",   512, 2048},
+    };
+
+    for (const auto& sc : cases) {
+        const size_t nelem = static_cast<size_t>(sc.M) * sc.D;
+        const uint32_t num_tiles = (sc.M / 32u) * (sc.D / 32u);
+
+        std::vector<bfloat16> vp_v(nelem), it_v(nelem), beta_v(nelem), gain_v(nelem), th_v(nelem);
+        std::vector<float> ref_s(nelem), ref_v(nelem);
+        for (size_t i = 0; i < nelem; ++i) {
+            float vp = 0.6f * std::sin(static_cast<float>(i) * 0.017f) + 0.5f;
+            float it = 1.1f * std::cos(static_cast<float>(i) * 0.023f) + 0.4f;
+            float bt = 0.75f + 0.20f * std::sin(static_cast<float>(i) * 0.011f);
+            float gn = 0.25f + 0.20f * std::cos(static_cast<float>(i) * 0.013f);
+            float th = 0.85f + 0.25f * std::sin(static_cast<float>(i) * 0.029f);
+            vp_v[i] = bfloat16(vp); it_v[i] = bfloat16(it);
+            beta_v[i] = bfloat16(bt); gain_v[i] = bfloat16(gn); th_v[i] = bfloat16(th);
+            float vpre = beta_v[i].to_float() * vp_v[i].to_float() + gain_v[i].to_float() * it_v[i].to_float();
+            float spk  = (vpre >= th_v[i].to_float()) ? 1.0f : 0.0f;
+            ref_s[i] = spk;
+            ref_v[i] = vpre - spk * th_v[i].to_float();
+        }
+
+        Tensor d_vp   = to_dev_tile(dev, vp_v,   ttnn::SimpleShape({1, 1, sc.M, sc.D}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_it   = to_dev_tile(dev, it_v,   ttnn::SimpleShape({1, 1, sc.M, sc.D}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_beta = to_dev_tile(dev, beta_v, ttnn::SimpleShape({1, 1, sc.M, sc.D}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_gain = to_dev_tile(dev, gain_v, ttnn::SimpleShape({1, 1, sc.M, sc.D}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_th   = to_dev_tile(dev, th_v,   ttnn::SimpleShape({1, 1, sc.M, sc.D}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_sout = to_dev_tile(dev, std::vector<bfloat16>(nelem, bfloat16(0.0f)),
+                                    ttnn::SimpleShape({1, 1, sc.M, sc.D}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_vout = to_dev_tile(dev, std::vector<bfloat16>(nelem, bfloat16(0.0f)),
+                                    ttnn::SimpleShape({1, 1, sc.M, sc.D}), DataType::BFLOAT16, dram_cfg);
+        Synchronize(dev);
+
+        auto run_unf = [&]() {
+            Tensor bv = ttnn::multiply(d_beta, d_vp, DataType::BFLOAT16, dram_cfg);
+            Tensor gi = ttnn::multiply(d_gain, d_it, DataType::BFLOAT16, dram_cfg);
+            Tensor vp = ttnn::add(bv, gi, DataType::BFLOAT16, dram_cfg); bv.deallocate(true); gi.deallocate(true);
+            Tensor df = ttnn::subtract(vp, d_th, DataType::BFLOAT16, dram_cfg);
+            Tensor sp = ttnn::gez(df, dram_cfg); df.deallocate(true);
+            Tensor rs = ttnn::multiply(sp, d_th, DataType::BFLOAT16, dram_cfg);
+            Tensor vn = ttnn::subtract(vp, rs, DataType::BFLOAT16, dram_cfg);
+            vp.deallocate(true); sp.deallocate(true); rs.deallocate(true); vn.deallocate(true);
+        };
+        run_unf(); Synchronize(dev);
+        const int iters = 30;
+        auto t0 = Clock::now();
+        for (int it = 0; it < iters; ++it) run_unf();
+        Synchronize(dev);
+        double unfused_us = us_since(t0) / iters;
+
+        Program prog = CreateProgram();
+        auto [num_cores_used, all_cores, cg1, cg2, nt1, nt2] = split_work_to_cores(grid, num_tiles);
+        const uint32_t tb = 2048u;
+        for (uint32_t ci = 0; ci < 8u; ++ci) {
+            auto idx = static_cast<tt::CBIndex>(ci);
+            CreateCircularBuffer(prog, all_cores,
+                CircularBufferConfig(16u * tb, {{idx, tt::DataFormat::Float16_b}}).set_page_size(idx, tb));
+        }
+
+        auto r_id = CreateKernel(prog, k_reader, all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        auto w_id = CreateKernel(prog, k_writer, all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+        auto c_id = CreateKernel(prog, k_compute, all_cores,
+            ComputeConfig{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
+
+        uint32_t toff = 0;
+        for (uint32_t idx = 0; idx < num_cores_used; ++idx) {
+            CoreCoord c = {idx / grid.y, idx % grid.y};
+            uint32_t nt = cg1.contains(c) ? nt1 : nt2;
+            SetRuntimeArgs(prog, r_id, c, {d_vp.buffer()->address(), d_beta.buffer()->address(),
+                                           d_gain.buffer()->address(), d_sout.buffer()->address(), toff, nt});
+            SetRuntimeArgs(prog, c_id, c, {nt});
+            SetRuntimeArgs(prog, w_id, c, {d_it.buffer()->address(), d_th.buffer()->address(),
+                                           d_vout.buffer()->address(), toff, nt});
+            toff += nt;
+        }
+
+        EnqueueProgram(dev->command_queue(), prog, true);
+        auto got_s = read_dev_rows_f32(d_sout, sc.M, sc.D);
+        auto got_v = read_dev_rows_f32(d_vout, sc.M, sc.D);
+        double pcc_s = compute_pcc(ref_s, got_s);
+        double pcc_v = compute_pcc(ref_v, got_v);
+
+        auto t1 = Clock::now();
+        for (int it = 0; it < iters; ++it) EnqueueProgram(dev->command_queue(), prog, false);
+        Finish(dev->command_queue());
+        double fused_us = us_since(t1) / iters;
+
+        // 5 input + 2 output = 7 BF16 tensors (14 B/elem)
+        double fused_bw_gbs = (14.0 * static_cast<double>(nelem) / 1e9) / (fused_us / 1e6);
+        double speedup = unfused_us / fused_us;
+
+        std::cout << "  [" << std::setw(4) << card_name << " | " << std::setw(28) << sc.label
+                  << " | " << std::setw(3) << num_cores_used << "/" << total_cores << "c] "
+                  << "Unfused=" << std::fixed << std::setprecision(1) << std::setw(7) << unfused_us << " us"
+                  << " | FusedL1=" << std::setw(7) << fused_us << " us"
+                  << " | Speedup=" << std::setprecision(2) << speedup << "x"
+                  << " | BW=" << std::setprecision(1) << fused_bw_gbs << " GB/s"
+                  << " | PCC_S=" << std::setprecision(6) << pcc_s
+                  << " | PCC_V=" << pcc_v << "\n";
+
+        csv << card_name << "," << sc.label << "," << sc.M << "," << sc.D << ","
+            << num_cores_used << "," << std::fixed << std::setprecision(2) << unfused_us << ","
+            << fused_us << "," << std::setprecision(3) << speedup << ","
+            << std::setprecision(2) << fused_bw_gbs << "," << std::setprecision(6) << pcc_s << "," << pcc_v << "\n";
+
+        d_vp.deallocate(true); d_it.deallocate(true); d_beta.deallocate(true);
+        d_gain.deallocate(true); d_th.deallocate(true); d_sout.deallocate(true); d_vout.deallocate(true);
+    }
+}
+
 int main(int argc, char** argv) {
     UmdProcessLock lock;
     std::string out_dir = "data";
@@ -609,6 +738,12 @@ int main(int argc, char** argv) {
     run_phase2d_fused_rmsnorm_gated(e150, "e150", csv2d);
     run_phase2d_fused_rmsnorm_gated(e75,  "e75",  csv2d);
     csv2d.close();
+
+    std::ofstream csv2e(out_dir + "/phase2e_fused_selective_plif.csv");
+    csv2e << "card,shape_label,M,D,cores_used,unfused_us,fused_l1_us,speedup,fused_bw_gbs,pcc_s,pcc_v\n";
+    run_phase2e_fused_selective_plif(e150, "e150", csv2e);
+    run_phase2e_fused_selective_plif(e75,  "e75",  csv2e);
+    csv2e.close();
 
     tt::tt_metal::detail::CloseDevices(devs);
     std::cout << "\n=== PHASE 2 COMPLETE ===\n";
