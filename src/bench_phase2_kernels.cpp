@@ -7,6 +7,7 @@
 // ============================================================================
 #include "gllm_common.hpp"
 #include <tt-metalium/work_split.hpp>
+#include "ttnn/operations/normalization/softmax/softmax.hpp"
 
 using namespace gllm;
 using namespace tt::tt_metal;
@@ -700,6 +701,170 @@ static void run_phase2e_fused_selective_plif(IDevice* dev, const std::string& ca
     }
 }
 
+static void run_phase2f_fused_sram_attention(IDevice* dev, const std::string& card_name, std::ofstream& csv) {
+    std::cout << "\n[Phase 2F] Custom RISC-V Single-Pass Fused L1 Flash-Attention-in-SRAM (arXiv:2407.13885) on "
+              << card_name << "...\n";
+
+    auto grid = dev->compute_with_storage_grid_size();
+    uint32_t total_cores = grid.x * grid.y;
+    MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+
+    std::string k_reader  = std::filesystem::absolute("kernels/fused_sram_attention_reader.cpp").string();
+    std::string k_compute = std::filesystem::absolute("kernels/fused_sram_attention_compute.cpp").string();
+    std::string k_writer  = std::filesystem::absolute("kernels/fused_sram_attention_writer.cpp").string();
+
+    struct AttnCase { std::string label; uint32_t H; uint32_t S; uint32_t D; };
+    std::vector<AttnCase> cases = {
+        {"Qwen2.5-0.5B_14H_S256_D64",  14, 256,  64},
+        {"Qwen3-0.6B_16H_S256_D128",   16, 256, 128},
+        {"Qwen2.5-3B_16H_S512_D64",    16, 512,  64},
+        {"Llama-7B_32H_S256_D128",     32, 256, 128},
+    };
+
+    auto ccfg = ttnn::GrayskullComputeKernelConfig{
+        .math_fidelity = MathFidelity::HiFi4, .math_approx_mode = false};
+
+    for (const auto& sc : cases) {
+        const uint32_t St = sc.S / 32u;
+        const uint32_t Kt = sc.D / 32u;
+        const uint32_t total_work = sc.H * St;
+        const size_t q_nelem  = static_cast<size_t>(sc.H) * sc.S * sc.D;
+        const size_t kt_nelem = static_cast<size_t>(sc.H) * sc.D * sc.S;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(sc.D));
+        uint32_t scale_bits = 0;
+        std::memcpy(&scale_bits, &scale, sizeof(float));
+
+        std::vector<bfloat16> q_v(q_nelem), kt_v(kt_nelem), v_v(q_nelem);
+        std::vector<float> ref_out(q_nelem, 0.0f);
+        for (uint32_t h = 0; h < sc.H; ++h) {
+            const size_t q_off  = static_cast<size_t>(h) * sc.S * sc.D;
+            const size_t kt_off = static_cast<size_t>(h) * sc.D * sc.S;
+            for (uint32_t i = 0; i < sc.S; ++i) {
+                for (uint32_t d = 0; d < sc.D; ++d) {
+                    float qx = 0.8f * std::sin(static_cast<float>(h * 13 + i * 7 + d * 3) * 0.031f);
+                    float kx = 0.8f * std::cos(static_cast<float>(h * 11 + i * 5 + d * 7) * 0.029f);
+                    float vx = 0.7f * std::sin(static_cast<float>(h * 17 + i * 3 + d * 11) * 0.023f);
+                    q_v[q_off + i * sc.D + d]  = bfloat16(qx);
+                    kt_v[kt_off + d * sc.S + i] = bfloat16(kx);
+                    v_v[q_off + i * sc.D + d]  = bfloat16(vx);
+                }
+            }
+            // Exact FP64/FP32 attention golden reference per head
+            std::vector<double> sc_row(sc.S);
+            for (uint32_t i = 0; i < sc.S; ++i) {
+                double rmax = -1e30;
+                for (uint32_t j = 0; j < sc.S; ++j) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < sc.D; ++d) {
+                        dot += static_cast<double>(q_v[q_off + i * sc.D + d].to_float()) *
+                               static_cast<double>(kt_v[kt_off + d * sc.S + j].to_float());
+                    }
+                    sc_row[j] = dot * static_cast<double>(scale);
+                    if (sc_row[j] > rmax) rmax = sc_row[j];
+                }
+                double sum_e = 0.0;
+                for (uint32_t j = 0; j < sc.S; ++j) { sc_row[j] = std::exp(sc_row[j] - rmax); sum_e += sc_row[j]; }
+                for (uint32_t d = 0; d < sc.D; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t j = 0; j < sc.S; ++j) {
+                        acc += (sc_row[j] / sum_e) * static_cast<double>(v_v[q_off + j * sc.D + d].to_float());
+                    }
+                    ref_out[q_off + i * sc.D + d] = static_cast<float>(acc);
+                }
+            }
+        }
+
+        // 4D [1, H, S, D] for unfused ttnn baseline (shares identical tile order with [1, 1, H*S, D]!)
+        Tensor d_q_4d  = to_dev_tile(dev, q_v,  ttnn::SimpleShape({1, sc.H, sc.S, sc.D}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_kt_4d = to_dev_tile(dev, kt_v, ttnn::SimpleShape({1, sc.H, sc.D, sc.S}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_v_4d  = to_dev_tile(dev, v_v,  ttnn::SimpleShape({1, sc.H, sc.S, sc.D}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_out   = to_dev_tile(dev, std::vector<bfloat16>(q_nelem, bfloat16(0.0f)),
+                                     ttnn::SimpleShape({1, sc.H, sc.S, sc.D}), DataType::BFLOAT16, dram_cfg);
+        Synchronize(dev);
+
+        // 1. Baseline: Unfused ttnn::matmul(Q, K^T) -> scale -> ttnn::softmax -> ttnn::matmul(P, V)
+        auto run_unf = [&]() {
+            Tensor s1 = ttnn::matmul(d_q_4d, d_kt_4d, false, false, dram_cfg, DataType::BFLOAT16,
+                                     std::nullopt, std::nullopt, ccfg);
+            Tensor s2 = ttnn::multiply(s1, scale, std::nullopt, dram_cfg); s1.deallocate(true);
+            Tensor p  = ttnn::softmax(s2, -1, dram_cfg, ccfg); s2.deallocate(true);
+            Tensor o  = ttnn::matmul(p, d_v_4d, false, false, dram_cfg, DataType::BFLOAT16,
+                                     std::nullopt, std::nullopt, ccfg); p.deallocate(true);
+            o.deallocate(true);
+        };
+        run_unf(); Synchronize(dev);
+        const int iters = 20;
+        auto t0 = Clock::now();
+        for (int it = 0; it < iters; ++it) run_unf();
+        Synchronize(dev);
+        double unfused_us = us_since(t0) / iters;
+
+        // 2. Custom Bare-Metal RISC-V Single-Pass Fused L1 Flash-Attention-in-SRAM
+        Program prog = CreateProgram();
+        auto [num_cores_used, all_cores, cg1, cg2, nw1, nw2] = split_work_to_cores(grid, total_work);
+        const uint32_t tb = 2048u;
+        auto make_cb = [&](tt::CBIndex idx, uint32_t nt) {
+            CreateCircularBuffer(prog, all_cores,
+                CircularBufferConfig(nt * tb, {{idx, tt::DataFormat::Float16_b}}).set_page_size(idx, tb));
+        };
+        make_cb(tt::CBIndex::c_0, 2 * Kt);   // Q_row [2*Kt] double-buffered (NoC 0 prefetch!)
+        make_cb(tt::CBIndex::c_1, Kt * St);  // K^T[head] cached in L1!
+        make_cb(tt::CBIndex::c_2, St * Kt);  // V[head] cached in L1!
+        make_cb(tt::CBIndex::c_3, 1);        // 1.0f reduction scaler
+        make_cb(tt::CBIndex::c_4, St);       // Scores / Probs [St] (100% L1!)
+        make_cb(tt::CBIndex::c_5, 1);        // RowMax / InvSum [1]
+        make_cb(tt::CBIndex::c_6, St);       // Exp [St]
+        make_cb(tt::CBIndex::c_7, 2 * Kt);   // Out_row [2*Kt] double-buffered (NoC 1 drain!)
+
+        auto r_id = CreateKernel(prog, k_reader, all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        auto w_id = CreateKernel(prog, k_writer, all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+        auto c_id = CreateKernel(prog, k_compute, all_cores,
+            ComputeConfig{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
+
+        uint32_t w_off = 0;
+        for (uint32_t idx = 0; idx < num_cores_used; ++idx) {
+            CoreCoord c = {idx / grid.y, idx % grid.y};
+            uint32_t nw = cg1.contains(c) ? nw1 : nw2;
+            SetRuntimeArgs(prog, r_id, c, {d_q_4d.buffer()->address(), d_kt_4d.buffer()->address(),
+                                           w_off, nw, St, Kt});
+            SetRuntimeArgs(prog, c_id, c, {w_off, nw, St, Kt, scale_bits});
+            SetRuntimeArgs(prog, w_id, c, {d_v_4d.buffer()->address(), d_out.buffer()->address(),
+                                           w_off, nw, St, Kt});
+            w_off += nw;
+        }
+
+        EnqueueProgram(dev->command_queue(), prog, true);
+        auto got_out = read_dev_rows_f32(d_out, sc.H * sc.S, sc.D);
+        double pcc = compute_pcc(ref_out, got_out);
+
+        auto t1 = Clock::now();
+        for (int it = 0; it < iters; ++it) EnqueueProgram(dev->command_queue(), prog, false);
+        Finish(dev->command_queue());
+        double fused_us = us_since(t1) / iters;
+
+        // Effective FLOPs: 2 * H * S * S * D (QK^T) + 2 * H * S * S * D (P@V) = 4 * H * S^2 * D
+        double gflops = (4.0 * sc.H * sc.S * sc.S * sc.D / 1e9) / (fused_us / 1e6);
+        double speedup = unfused_us / fused_us;
+
+        std::cout << "  [" << std::setw(4) << card_name << " | " << std::setw(26) << sc.label
+                  << " | " << std::setw(3) << num_cores_used << "/" << total_cores << "c] "
+                  << "Unfused=" << std::fixed << std::setprecision(1) << std::setw(7) << unfused_us << " us"
+                  << " | FusedSRAM=" << std::setw(7) << fused_us << " us"
+                  << " | Speedup=" << std::setprecision(2) << speedup << "x"
+                  << " | " << std::setprecision(0) << gflops << " GF/s"
+                  << " | PCC=" << std::setprecision(6) << pcc << "\n";
+
+        csv << card_name << "," << sc.label << "," << sc.H << "," << sc.S << "," << sc.D << ","
+            << num_cores_used << "," << std::fixed << std::setprecision(2) << unfused_us << ","
+            << fused_us << "," << std::setprecision(3) << speedup << ","
+            << std::setprecision(1) << gflops << "," << std::setprecision(6) << pcc << "\n";
+
+        d_q_4d.deallocate(true); d_kt_4d.deallocate(true); d_v_4d.deallocate(true); d_out.deallocate(true);
+    }
+}
+
 int main(int argc, char** argv) {
     UmdProcessLock lock;
     std::string out_dir = "data";
@@ -744,6 +909,12 @@ int main(int argc, char** argv) {
     run_phase2e_fused_selective_plif(e150, "e150", csv2e);
     run_phase2e_fused_selective_plif(e75,  "e75",  csv2e);
     csv2e.close();
+
+    std::ofstream csv2f(out_dir + "/phase2f_fused_sram_attention.csv");
+    csv2f << "card,shape_label,H,S,D,cores_used,unfused_us,fused_sram_us,speedup,gflops,pcc_vs_fp32\n";
+    run_phase2f_fused_sram_attention(e150, "e150", csv2f);
+    run_phase2f_fused_sram_attention(e75,  "e75",  csv2f);
+    csv2f.close();
 
     tt::tt_metal::detail::CloseDevices(devs);
     std::cout << "\n=== PHASE 2 COMPLETE ===\n";
