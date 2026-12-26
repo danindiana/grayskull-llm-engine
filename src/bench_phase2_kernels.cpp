@@ -8,6 +8,7 @@
 #include "gllm_common.hpp"
 #include <tt-metalium/work_split.hpp>
 #include "ttnn/operations/normalization/softmax/softmax.hpp"
+#include "ttnn/operations/reduction/generic/generic_reductions.hpp"
 
 using namespace gllm;
 using namespace tt::tt_metal;
@@ -1754,6 +1755,178 @@ static void run_phase2k_fused_himuon_ns5(IDevice* dev, const std::string& card_n
     }
 }
 
+// ============================================================================
+// PHASE 2L: Single-Pass Fused L1 DeepSeek mHC 20-Step Sinkhorn-Knopp Projection
+// Refactors DeepSeek-AI mHC (arXiv:2512.24880): projects unconstrained mixing
+// matrices onto the Birkhoff polytope (doubly stochastic: row sums = col sums = 1)
+// by fusing 163 operations (stable exp + 20 row/col normalizations) in L1 SRAM!
+// ============================================================================
+static void run_phase2l_fused_mhc_sinkhorn(IDevice* dev, const std::string& card_name, std::ofstream& csv) {
+    auto grid = dev->compute_with_storage_grid_size();
+    const uint32_t gx = static_cast<uint32_t>(grid.x);
+    const uint32_t gy = static_cast<uint32_t>(grid.y);
+    const uint32_t total_cores = gx * gy;
+
+    std::cout << "\n--- Phase 2L: Fused L1 DeepSeek mHC 20-Step Sinkhorn-Knopp (arXiv:2512.24880) ["
+              << card_name << ", " << total_cores << " cores] ---\n";
+
+    struct ShapeCfg { const char* label; uint32_t num_mats; };
+    const ShapeCfg shapes[] = {
+        {"mHC-Sinkhorn20  256 mats (256K)",   256},
+        {"mHC-Sinkhorn20  512 mats (512K)",   512},
+        {"mHC-Sinkhorn20 1024 mats (1.0M)",  1024},
+        {"mHC-Sinkhorn20 2048 mats (2.1M)",  2048},
+    };
+
+    constexpr uint32_t SK_ITERS = 20u;
+    constexpr float EPS = 1e-6f;
+    const uint32_t eps_bits = std::bit_cast<uint32_t>(EPS);
+
+    for (const auto& sc : shapes) {
+        const uint32_t B_cnt = sc.num_mats;
+        const uint32_t rows  = B_cnt * 32u;
+        const size_t nelem   = static_cast<size_t>(B_cnt) * 1024u;
+
+        std::mt19937 rng(251224880u + B_cnt);
+        std::normal_distribution<float> nd(0.0f, 1.2f);
+        std::vector<float> H(nelem), ref_M(nelem);
+        for (float& v : H) v = nd(rng);
+
+        // Exact FP64 20-step Sinkhorn-Knopp Birkhoff projection reference
+        for (uint32_t blk = 0; blk < B_cnt; ++blk) {
+            const float* h = H.data() + static_cast<size_t>(blk) * 1024u;
+            double M[32][32];
+            double mx = -1e30;
+            for (int i = 0; i < 1024; ++i) mx = std::max(mx, static_cast<double>(h[i]));
+            for (int r = 0; r < 32; ++r)
+                for (int c = 0; c < 32; ++c) M[r][c] = std::exp(static_cast<double>(h[r * 32 + c]) - mx);
+            for (uint32_t s = 0; s < SK_ITERS; ++s) {
+                for (int r = 0; r < 32; ++r) {
+                    double rs = EPS;
+                    for (int c = 0; c < 32; ++c) rs += M[r][c];
+                    for (int c = 0; c < 32; ++c) M[r][c] /= rs;
+                }
+                for (int c = 0; c < 32; ++c) {
+                    double cs = EPS;
+                    for (int r = 0; r < 32; ++r) cs += M[r][c];
+                    for (int r = 0; r < 32; ++r) M[r][c] /= cs;
+                }
+            }
+            float* outp = ref_M.data() + static_cast<size_t>(blk) * 1024u;
+            for (int r = 0; r < 32; ++r)
+                for (int c = 0; c < 32; ++c) outp[r * 32 + c] = static_cast<float>(M[r][c]);
+        }
+
+        MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+        std::vector<bfloat16> h_bf16(nelem);
+        for (size_t i = 0; i < nelem; ++i) h_bf16[i] = bfloat16(H[i]);
+
+        Tensor d_h   = to_dev_tile(dev, h_bf16, ttnn::SimpleShape({1, 1, rows, 32u}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_out = to_dev_tile(dev, std::vector<bfloat16>(nelem, bfloat16(0.0f)),
+                                   ttnn::SimpleShape({1, 1, rows, 32u}), DataType::BFLOAT16, dram_cfg);
+
+        // Unfused TTNN 20-Step Sinkhorn-Knopp baseline in DRAM (batched [B_cnt, 1, 32, 32])
+        Tensor b_h = to_dev_tile(dev, h_bf16, ttnn::SimpleShape({B_cnt, 1u, 32u, 32u}), DataType::BFLOAT16, dram_cfg);
+        auto run_unfused = [&]() {
+            // 20 alternating row-softmax + col-norm proxy (using ttnn::softmax(-1) + ttnn::exp/sum/recip)
+            Tensor cur = ttnn::exp(b_h, false, dram_cfg);
+            for (uint32_t s = 0; s < SK_ITERS; ++s) {
+                Tensor rs  = ttnn::sum(cur, -1, true, dram_cfg);
+                Tensor rse = ttnn::add(rs, EPS, std::nullopt, dram_cfg); rs.deallocate(true);
+                Tensor rinv = ttnn::reciprocal(rse, dram_cfg); rse.deallocate(true);
+                Tensor mh  = ttnn::multiply(cur, rinv, DataType::BFLOAT16, dram_cfg); cur.deallocate(true); rinv.deallocate(true);
+
+                Tensor cs  = ttnn::sum(mh, -2, true, dram_cfg);
+                Tensor cse = ttnn::add(cs, EPS, std::nullopt, dram_cfg); cs.deallocate(true);
+                Tensor cinv = ttnn::reciprocal(cse, dram_cfg); cse.deallocate(true);
+                cur = ttnn::multiply(mh, cinv, DataType::BFLOAT16, dram_cfg); mh.deallocate(true); cinv.deallocate(true);
+            }
+            cur.deallocate(true);
+        };
+        run_unfused();
+        Finish(dev->command_queue());
+        const int iters_unf = 5;
+        auto t0 = Clock::now();
+        for (int it = 0; it < iters_unf; ++it) run_unfused();
+        Finish(dev->command_queue());
+        double unfused_us = us_since(t0) / iters_unf;
+        b_h.deallocate(true);
+
+        // Build Single-Pass Fused L1 DeepSeek mHC Sinkhorn-Knopp Program (6 contiguous CBs CB0..CB5)
+        auto [nc, all_c, cg1, cg2, nt1, nt2] = split_work_to_cores(grid, B_cnt);
+        Program prog = CreateProgram();
+        const uint32_t tb = 2048u;
+        const uint32_t cb_tiles[6] = {4u, 1u, 2u, 2u, 2u, 4u};
+        for (uint32_t ci = 0; ci < 6u; ++ci) {
+            auto idx = static_cast<tt::CBIndex>(ci);
+            CreateCircularBuffer(prog, all_c,
+                CircularBufferConfig(cb_tiles[ci] * tb, {{idx, tt::DataFormat::Float16_b}}).set_page_size(idx, tb));
+        }
+
+        auto r_id = CreateKernel(prog, "kernels/fused_himuon_ns5_reader.cpp", all_c,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        auto w_id = CreateKernel(prog, "kernels/fused_mhc_sinkhorn_writer.cpp", all_c,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+        auto c_id = CreateKernel(prog, "kernels/fused_mhc_sinkhorn_compute.cpp", all_c,
+            ComputeConfig{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
+
+        uint32_t toff = 0u;
+        for (uint32_t i = 0; i < nc; ++i) {
+            CoreCoord c{i / gy, i % gy};
+            uint32_t nt = cg1.contains(c) ? nt1 : nt2;
+            SetRuntimeArgs(prog, r_id, c, {d_h.buffer()->address(), toff, nt});
+            SetRuntimeArgs(prog, w_id, c, {d_out.buffer()->address(), toff, nt});
+            SetRuntimeArgs(prog, c_id, c, {nt, SK_ITERS, eps_bits});
+            toff += nt;
+        }
+
+        EnqueueProgram(dev->command_queue(), prog, true);
+        auto got = read_dev_rows_f32(d_out, rows, 32u);
+        double pcc = compute_pcc(ref_M, got);
+
+        // Verify Birkhoff Polytope doubly-stochastic invariant: max |row_sum - 1| & |col_sum - 1|
+        double max_ds_err = 0.0;
+        for (uint32_t blk = 0; blk < std::min<uint32_t>(B_cnt, 32u); ++blk) {
+            const float* m = got.data() + static_cast<size_t>(blk) * 1024u;
+            for (int r = 0; r < 32; ++r) {
+                double rs = 0.0;
+                for (int c = 0; c < 32; ++c) rs += m[r * 32 + c];
+                max_ds_err = std::max(max_ds_err, std::abs(rs - 1.0));
+            }
+            for (int c = 0; c < 32; ++c) {
+                double cs = 0.0;
+                for (int r = 0; r < 32; ++r) cs += m[r * 32 + c];
+                max_ds_err = std::max(max_ds_err, std::abs(cs - 1.0));
+            }
+        }
+
+        const int iters = 20;
+        auto t1 = Clock::now();
+        for (int it = 0; it < iters; ++it) EnqueueProgram(dev->command_queue(), prog, false);
+        Finish(dev->command_queue());
+        double fused_us = us_since(t1) / iters;
+
+        double mats_per_ms = static_cast<double>(B_cnt) / (fused_us / 1000.0);
+        double speedup = unfused_us / fused_us;
+
+        std::cout << "  [" << std::setw(4) << card_name << " | " << std::setw(31) << sc.label
+                  << " | " << std::setw(3) << nc << "/" << total_cores << "c] "
+                  << "Unfused=" << std::fixed << std::setprecision(1) << std::setw(8) << unfused_us << " us"
+                  << " | FusedL1=" << std::setw(6) << fused_us << " us"
+                  << " | Speedup=" << std::setprecision(2) << speedup << "x"
+                  << " | " << std::setprecision(1) << mats_per_ms << " kmats/s"
+                  << " | DS_err=" << std::setprecision(4) << max_ds_err
+                  << " | PCC=" << std::setprecision(6) << pcc << "\n";
+
+        csv << card_name << "," << sc.label << "," << B_cnt << "," << nc << ","
+            << std::fixed << std::setprecision(2) << unfused_us << "," << fused_us << ","
+            << std::setprecision(3) << speedup << "," << std::setprecision(2) << mats_per_ms << ","
+            << std::setprecision(5) << max_ds_err << "," << std::setprecision(6) << pcc << "\n";
+
+        d_h.deallocate(true); d_out.deallocate(true);
+    }
+}
+
 int main(int argc, char** argv) {
     UmdProcessLock lock;
     std::string out_dir = "data";
@@ -1834,6 +2007,12 @@ int main(int argc, char** argv) {
     run_phase2k_fused_himuon_ns5(e150, "e150", csv2k);
     run_phase2k_fused_himuon_ns5(e75,  "e75",  csv2k);
     csv2k.close();
+
+    std::ofstream csv2l(out_dir + "/phase2l_fused_mhc_sinkhorn.csv");
+    csv2l << "card,shape_label,num_mats,cores_used,unfused_us,fused_l1_us,speedup,kmats_s,max_ds_err,pcc_vs_fp64\n";
+    run_phase2l_fused_mhc_sinkhorn(e150, "e150", csv2l);
+    run_phase2l_fused_mhc_sinkhorn(e75,  "e75",  csv2l);
+    csv2l.close();
 
     tt::tt_metal::detail::CloseDevices(devs);
     std::cout << "\n=== PHASE 2 COMPLETE ===\n";
