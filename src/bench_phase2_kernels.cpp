@@ -1578,6 +1578,182 @@ static void run_phase2j_fused_moe_router(IDevice* dev, const std::string& card_n
     }
 }
 
+// ============================================================================
+// PHASE 2K: Single-Pass Fused L1 Hierarchical Muon (HiMuon) 5-Step Newton-Schulz
+// Refactors HiMuon (arXiv:2606.27216), DMuon (arXiv:2606.27153) & DMuon-2 (2611.07084).
+// Fuses Frobenius norm + 5 quintic Newton-Schulz iterations (15 FPU 32x32 MatMuls,
+// 44 ops total!) completely inside L1 SRAM across 8 contiguous CBs (CB0..CB7, HiFi4)!
+// ============================================================================
+static void run_phase2k_fused_himuon_ns5(IDevice* dev, const std::string& card_name, std::ofstream& csv) {
+    auto grid = dev->compute_with_storage_grid_size();
+    const uint32_t gx = static_cast<uint32_t>(grid.x);
+    const uint32_t gy = static_cast<uint32_t>(grid.y);
+    const uint32_t total_cores = gx * gy;
+
+    std::cout << "\n--- Phase 2K: Fused L1 HiMuon 5-Step Quintic Newton-Schulz (arXiv:2606.27216 / DMuon) ["
+              << card_name << ", " << total_cores << " cores] ---\n";
+
+    struct ShapeCfg { const char* label; uint32_t num_blocks; };
+    const ShapeCfg shapes[] = {
+        {"HiMuon-32x32  256 blocks (256K)",   256},
+        {"HiMuon-32x32  512 blocks (512K)",   512},
+        {"HiMuon-32x32 1024 blocks (1.0M)",  1024},
+        {"HiMuon-32x32 2048 blocks (2.1M)",  2048},
+    };
+
+    constexpr uint32_t NS_STEPS = 5u;
+    constexpr float A_COEF = 3.4445f;
+    constexpr float B_COEF = -4.7750f;
+    constexpr float C_COEF = 2.0315f;
+    constexpr float EPS    = 1e-7f;
+
+    const uint32_t eps_bits   = std::bit_cast<uint32_t>(EPS);
+    const uint32_t a_bits     = std::bit_cast<uint32_t>(A_COEF);
+    const uint32_t inv_a_bits = std::bit_cast<uint32_t>(1.0f / A_COEF);
+    const uint32_t b_bits     = std::bit_cast<uint32_t>(B_COEF);
+    const uint32_t c_div_b    = std::bit_cast<uint32_t>(C_COEF / B_COEF);
+
+    for (const auto& sc : shapes) {
+        const uint32_t B_cnt = sc.num_blocks;
+        const uint32_t rows  = B_cnt * 32u;
+        const size_t nelem   = static_cast<size_t>(B_cnt) * 1024u;
+
+        std::mt19937 rng(260627216u + B_cnt);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> G(nelem), ref_X5(nelem);
+        for (float& v : G) v = nd(rng);
+
+        // Exact FP64 5-step quintic Newton-Schulz reference per 32x32 block
+        for (uint32_t blk = 0; blk < B_cnt; ++blk) {
+            const float* g = G.data() + static_cast<size_t>(blk) * 1024u;
+            double X[32][32], A[32][32], A2[32][32], Bm[32][32], Xn[32][32];
+            double sq = 0.0;
+            for (int i = 0; i < 1024; ++i) sq += static_cast<double>(g[i]) * g[i];
+            double invf = 1.0 / std::sqrt(sq + EPS);
+            for (int r = 0; r < 32; ++r)
+                for (int c = 0; c < 32; ++c) X[r][c] = static_cast<double>(g[r * 32 + c]) * invf;
+
+            for (uint32_t s = 0; s < NS_STEPS; ++s) {
+                for (int r = 0; r < 32; ++r)
+                    for (int c = 0; c < 32; ++c) {
+                        double acc = 0.0;
+                        for (int k = 0; k < 32; ++k) acc += X[r][k] * X[c][k];
+                        A[r][c] = acc;
+                    }
+                for (int r = 0; r < 32; ++r)
+                    for (int c = 0; c < 32; ++c) {
+                        double acc = 0.0;
+                        for (int k = 0; k < 32; ++k) acc += A[r][k] * A[k][c];
+                        A2[r][c] = acc;
+                        Bm[r][c] = B_COEF * A[r][c] + C_COEF * A2[r][c];
+                    }
+                for (int r = 0; r < 32; ++r)
+                    for (int c = 0; c < 32; ++c) {
+                        double acc = 0.0;
+                        for (int k = 0; k < 32; ++k) acc += Bm[r][k] * X[k][c];
+                        Xn[r][c] = A_COEF * X[r][c] + acc;
+                    }
+                std::memcpy(X, Xn, sizeof(X));
+            }
+            float* outp = ref_X5.data() + static_cast<size_t>(blk) * 1024u;
+            for (int r = 0; r < 32; ++r)
+                for (int c = 0; c < 32; ++c) outp[r * 32 + c] = static_cast<float>(X[r][c]);
+        }
+
+        MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+        std::vector<bfloat16> g_bf16(nelem);
+        for (size_t i = 0; i < nelem; ++i) g_bf16[i] = bfloat16(G[i]);
+
+        Tensor d_g   = to_dev_tile(dev, g_bf16, ttnn::SimpleShape({1, 1, rows, 32u}), DataType::BFLOAT16, dram_cfg);
+        Tensor d_out = to_dev_tile(dev, std::vector<bfloat16>(nelem, bfloat16(0.0f)),
+                                   ttnn::SimpleShape({1, 1, rows, 32u}), DataType::BFLOAT16, dram_cfg);
+
+        // Unfused TTNN 5-Step Newton-Schulz baseline (batched [B_cnt, 1, 32, 32] in DRAM!)
+        Tensor b_g = to_dev_tile(dev, g_bf16, ttnn::SimpleShape({B_cnt, 1u, 32u, 32u}), DataType::BFLOAT16, dram_cfg);
+        auto run_unfused = [&]() {
+            // Even EXCLUDING Frobenius norm (lower bound on unfused latency!): 5 NS steps in DRAM
+            Tensor xk = b_g;
+            for (uint32_t s = 0; s < NS_STEPS; ++s) {
+                Tensor a   = ttnn::matmul(xk, xk, false, true);
+                Tensor a2  = ttnn::matmul(a, a);
+                Tensor ba  = ttnn::multiply(a, B_COEF);
+                Tensor ca2 = ttnn::multiply(a2, C_COEF); a.deallocate(true); a2.deallocate(true);
+                Tensor bm  = ttnn::add(ba, ca2); ba.deallocate(true); ca2.deallocate(true);
+                Tensor bx  = ttnn::matmul(bm, xk); bm.deallocate(true);
+                Tensor ax  = ttnn::multiply(xk, A_COEF);
+                Tensor xn  = ttnn::add(ax, bx); ax.deallocate(true); bx.deallocate(true);
+                if (s > 0) xk.deallocate(true);
+                xk = std::move(xn);
+            }
+            xk.deallocate(true);
+        };
+        run_unfused();
+        Finish(dev->command_queue());
+        const int iters = 15;
+        auto t0 = Clock::now();
+        for (int it = 0; it < iters; ++it) run_unfused();
+        Finish(dev->command_queue());
+        double unfused_us = us_since(t0) / iters;
+        b_g.deallocate(true);
+
+        // Build Single-Pass Fused L1 HiMuon 5-Step Newton-Schulz Program (8 contiguous CBs CB0..CB7)
+        auto [nc, all_c, cg1, cg2, nt1, nt2] = split_work_to_cores(grid, B_cnt);
+        Program prog = CreateProgram();
+        const uint32_t tb = 2048u;
+        const uint32_t cb_tiles[8] = {4u, 1u, 2u, 2u, 2u, 2u, 2u, 4u};
+        for (uint32_t ci = 0; ci < 8u; ++ci) {
+            auto idx = static_cast<tt::CBIndex>(ci);
+            CreateCircularBuffer(prog, all_c,
+                CircularBufferConfig(cb_tiles[ci] * tb, {{idx, tt::DataFormat::Float16_b}}).set_page_size(idx, tb));
+        }
+
+        auto r_id = CreateKernel(prog, "kernels/fused_himuon_ns5_reader.cpp", all_c,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        auto w_id = CreateKernel(prog, "kernels/fused_himuon_ns5_writer.cpp", all_c,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+        auto c_id = CreateKernel(prog, "kernels/fused_himuon_ns5_compute.cpp", all_c,
+            ComputeConfig{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
+
+        uint32_t toff = 0u;
+        for (uint32_t i = 0; i < nc; ++i) {
+            CoreCoord c{i / gy, i % gy};
+            uint32_t nt = cg1.contains(c) ? nt1 : nt2;
+            SetRuntimeArgs(prog, r_id, c, {d_g.buffer()->address(), toff, nt});
+            SetRuntimeArgs(prog, w_id, c, {d_out.buffer()->address(), toff, nt});
+            SetRuntimeArgs(prog, c_id, c, {nt, NS_STEPS, eps_bits, a_bits, inv_a_bits, b_bits, c_div_b});
+            toff += nt;
+        }
+
+        EnqueueProgram(dev->command_queue(), prog, true);
+        auto got = read_dev_rows_f32(d_out, rows, 32u);
+        double pcc = compute_pcc(ref_X5, got);
+
+        auto t1 = Clock::now();
+        for (int it = 0; it < iters; ++it) EnqueueProgram(dev->command_queue(), prog, false);
+        Finish(dev->command_queue());
+        double fused_us = us_since(t1) / iters;
+
+        // 15 FPU 32x32 MatMuls (15 * 2 * 32^3 = 983,040 FLOPs) + 29*1024 eltwise = ~1.013 MFLOPs/block
+        double gflops  = (1012736.0 * B_cnt) / (fused_us * 1e3);
+        double speedup = unfused_us / fused_us;
+
+        std::cout << "  [" << std::setw(4) << card_name << " | " << std::setw(31) << sc.label
+                  << " | " << std::setw(3) << nc << "/" << total_cores << "c] "
+                  << "Unfused=" << std::fixed << std::setprecision(1) << std::setw(8) << unfused_us << " us"
+                  << " | FusedL1=" << std::setw(6) << fused_us << " us"
+                  << " | Speedup=" << std::setprecision(2) << speedup << "x"
+                  << " | " << std::setprecision(0) << gflops << " GF/s"
+                  << " | PCC=" << std::setprecision(6) << pcc << "\n";
+
+        csv << card_name << "," << sc.label << "," << B_cnt << "," << nc << ","
+            << std::fixed << std::setprecision(2) << unfused_us << "," << fused_us << ","
+            << std::setprecision(3) << speedup << "," << std::setprecision(1) << gflops << ","
+            << std::setprecision(6) << pcc << "\n";
+
+        d_g.deallocate(true); d_out.deallocate(true);
+    }
+}
+
 int main(int argc, char** argv) {
     UmdProcessLock lock;
     std::string out_dir = "data";
@@ -1652,6 +1828,12 @@ int main(int argc, char** argv) {
     run_phase2j_fused_moe_router(e150, "e150", csv2j);
     run_phase2j_fused_moe_router(e75,  "e75",  csv2j);
     csv2j.close();
+
+    std::ofstream csv2k(out_dir + "/phase2k_fused_himuon_ns5.csv");
+    csv2k << "card,shape_label,num_blocks,cores_used,unfused_us,fused_l1_us,speedup,gflops,pcc_vs_fp64\n";
+    run_phase2k_fused_himuon_ns5(e150, "e150", csv2k);
+    run_phase2k_fused_himuon_ns5(e75,  "e75",  csv2k);
+    csv2k.close();
 
     tt::tt_metal::detail::CloseDevices(devs);
     std::cout << "\n=== PHASE 2 COMPLETE ===\n";
