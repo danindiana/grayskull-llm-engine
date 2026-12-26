@@ -61,38 +61,38 @@ void kernel_main() {
 
         for (uint32_t kt = 0; kt < Kt; kt += BLOCK) {
             const uint32_t b = (Kt - kt < BLOCK) ? (Kt - kt) : BLOCK;
-            cb_reserve_back(cb_x, b);
+            cb_reserve_back(cb_x, BLOCK);
             uint32_t l1_x = get_write_ptr(cb_x);
             for (uint32_t j = 0; j < b; ++j) {
                 noc_async_read_tile(row_base + kt + j, s_x, l1_x);
                 l1_x += tile_bytes;
             }
             noc_async_read_barrier();
-            cb_push_back(cb_x, b);
+            cb_push_back(cb_x, BLOCK);
 
             if (kt > 0) {
                 const uint32_t ob = (Kt - out_kt < BLOCK) ? (Kt - out_kt) : BLOCK;
-                cb_wait_front(cb_zout, ob);
+                cb_wait_front(cb_zout, BLOCK);
                 uint32_t l1_zo = get_read_ptr(cb_zout);
                 for (uint32_t j = 0; j < ob; ++j) {
                     noc_async_write_tile(row_base + out_kt + j, s_zout, l1_zo);
                     l1_zo += tile_bytes;
                 }
                 noc_async_writes_flushed();
-                cb_pop_front(cb_zout, ob);
+                cb_pop_front(cb_zout, BLOCK);
                 out_kt += ob;
             }
         }
         while (out_kt < Kt) {
             const uint32_t ob = (Kt - out_kt < BLOCK) ? (Kt - out_kt) : BLOCK;
-            cb_wait_front(cb_zout, ob);
+            cb_wait_front(cb_zout, BLOCK);
             uint32_t l1_zo = get_read_ptr(cb_zout);
             for (uint32_t j = 0; j < ob; ++j) {
                 noc_async_write_tile(row_base + out_kt + j, s_zout, l1_zo);
                 l1_zo += tile_bytes;
             }
             noc_async_writes_flushed();
-            cb_pop_front(cb_zout, ob);
+            cb_pop_front(cb_zout, BLOCK);
             out_kt += ob;
         }
     }

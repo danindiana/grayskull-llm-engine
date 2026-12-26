@@ -49,10 +49,10 @@ void MAIN {
         add_tiles_init(cb_x, cb_r);
         for (uint32_t kt = 0; kt < Kt; kt += BLOCK) {
             const uint32_t b = (Kt - kt < BLOCK) ? (Kt - kt) : BLOCK;
-            cb_wait_front(cb_x, b);
-            cb_wait_front(cb_r, b);
+            cb_wait_front(cb_x, BLOCK);
+            cb_wait_front(cb_r, BLOCK);
             cb_reserve_back(cb_z,    b);
-            cb_reserve_back(cb_zout, b);
+            cb_reserve_back(cb_zout, BLOCK);
 
             tile_regs_acquire();
             for (uint32_t j = 0; j < b; ++j) {
@@ -67,9 +67,9 @@ void MAIN {
             }
             tile_regs_release();
 
-            cb_pop_front(cb_x, b);
-            cb_pop_front(cb_r, b);
-            cb_push_back(cb_zout, b);
+            cb_pop_front(cb_x, BLOCK);
+            cb_pop_front(cb_r, BLOCK);
+            cb_push_back(cb_zout, BLOCK);
             cb_push_back(cb_z,    b);
         }
 
@@ -132,7 +132,7 @@ void MAIN {
         init_bcast<EltwiseBinaryType::ELWMUL, BroadcastType::COL>(cb_z, cb_sq, cb_yout);
         for (uint32_t kt = 0; kt < Kt; kt += BLOCK) {
             const uint32_t b = (Kt - kt < BLOCK) ? (Kt - kt) : BLOCK;
-            cb_reserve_back(cb_yout, b);
+            cb_reserve_back(cb_yout, BLOCK);
 
             tile_regs_acquire();
             mul_bcast_cols_init_short(cb_z, cb_sq);
@@ -151,7 +151,7 @@ void MAIN {
             }
             tile_regs_release();
 
-            cb_push_back(cb_yout, b);
+            cb_push_back(cb_yout, BLOCK);
         }
 
         cb_pop_front(cb_sq, 1);
