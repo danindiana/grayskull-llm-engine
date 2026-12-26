@@ -1064,6 +1064,143 @@ static void run_phase2g_fused_bitnet158_linear(IDevice* dev, const std::string& 
     }
 }
 
+static void run_phase2h_fused_mamba2_ssd(IDevice* dev, const std::string& card_name, std::ofstream& csv) {
+    std::cout << "\n[Phase 2H] Custom RISC-V Fused L1 Mamba-2 / Gated-DeltaNet SSD Recurrent Step (arXiv:2612.39043 / 2608.21952) on " << card_name << "...\n";
+
+    auto grid = dev->compute_with_storage_grid_size();
+    uint32_t total_cores = grid.x * grid.y;
+    MemoryConfig dram_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+
+    std::string k_reader  = std::filesystem::absolute("kernels/fused_mamba2_ssd_reader.cpp").string();
+    std::string k_compute = std::filesystem::absolute("kernels/fused_mamba2_ssd_compute.cpp").string();
+    std::string k_writer  = std::filesystem::absolute("kernels/fused_mamba2_ssd_writer.cpp").string();
+
+    struct ShapeCase { std::string label; uint32_t M; uint32_t N; };
+    std::vector<ShapeCase> cases = {
+        {"Mamba2-2.7B_Decode_64x2048",    64, 2048},
+        {"Mamba2-2.7B_State_256x2048",   256, 2048},
+        {"DeltaNet-4B_State_512x2048",   512, 2048},
+        {"Mamba2-8B_Batch_1024x2048",   1024, 2048},
+    };
+
+    const float d_skip = 0.25f;
+    const uint32_t d_skip_bits = std::bit_cast<uint32_t>(d_skip);
+
+    for (const auto& sc : cases) {
+        size_t nelem = static_cast<size_t>(sc.M) * sc.N;
+        uint32_t num_tiles = (sc.M / 32u) * (sc.N / 32u);
+
+        std::vector<bfloat16> hp_v(nelem), g_v(nelem), bx_v(nelem), c_v(nelem), x_v(nelem), z_v(nelem);
+        std::vector<float> ref_h(nelem), ref_y(nelem);
+        for (size_t i = 0; i < nelem; ++i) {
+            float hp = 0.6f * std::sin(static_cast<float>(i % 4099u) * 0.013f);
+            float g  = -0.5f - 0.45f * std::cos(static_cast<float>(i % 3571u) * 0.017f); // g in [-0.95, -0.05]
+            float bx = 0.5f * std::cos(static_cast<float>(i % 2999u) * 0.019f);
+            float cv = 0.7f * std::sin(static_cast<float>(i % 2657u) * 0.023f);
+            float xv = 0.8f * std::cos(static_cast<float>(i % 2203u) * 0.011f);
+            float zv = 1.2f * std::sin(static_cast<float>(i % 1997u) * 0.029f);
+            hp_v[i] = bfloat16(hp); g_v[i] = bfloat16(g); bx_v[i] = bfloat16(bx);
+            c_v[i]  = bfloat16(cv); x_v[i] = bfloat16(xv); z_v[i] = bfloat16(zv);
+
+            float hn = std::exp(g) * hp + bx;
+            float sz = zv / (1.0f + std::exp(-zv));
+            ref_h[i] = hn;
+            ref_y[i] = sz * (cv * hn + d_skip * xv);
+        }
+
+        ttnn::SimpleShape sh({1, 1, sc.M, sc.N});
+        Tensor d_hp = to_dev_tile(dev, hp_v, sh, DataType::BFLOAT16, dram_cfg);
+        Tensor d_g  = to_dev_tile(dev, g_v,  sh, DataType::BFLOAT16, dram_cfg);
+        Tensor d_bx = to_dev_tile(dev, bx_v, sh, DataType::BFLOAT16, dram_cfg);
+        Tensor d_c  = to_dev_tile(dev, c_v,  sh, DataType::BFLOAT16, dram_cfg);
+        Tensor d_x  = to_dev_tile(dev, x_v,  sh, DataType::BFLOAT16, dram_cfg);
+        Tensor d_z  = to_dev_tile(dev, z_v,  sh, DataType::BFLOAT16, dram_cfg);
+        Tensor d_hn = to_dev_tile(dev, std::vector<bfloat16>(nelem, bfloat16(0.0f)), sh, DataType::BFLOAT16, dram_cfg);
+        Tensor d_y  = to_dev_tile(dev, std::vector<bfloat16>(nelem, bfloat16(0.0f)), sh, DataType::BFLOAT16, dram_cfg);
+        Synchronize(dev);
+
+        // 1. Baseline: Unfused 9-op ttnn Mamba-2 SSD recurrence + gated readout
+        auto run_unf = [&]() {
+            Tensor a   = ttnn::exp(d_g, false, dram_cfg);
+            Tensor ah  = ttnn::multiply(a, d_hp, std::nullopt, dram_cfg); a.deallocate(true);
+            Tensor hn  = ttnn::add(ah, d_bx, std::nullopt, dram_cfg); ah.deallocate(true);
+            Tensor ch  = ttnn::multiply(d_c, hn, std::nullopt, dram_cfg); hn.deallocate(true);
+            Tensor dx  = ttnn::multiply(d_x, d_skip, std::nullopt, dram_cfg);
+            Tensor rd  = ttnn::add(ch, dx, std::nullopt, dram_cfg); ch.deallocate(true); dx.deallocate(true);
+            Tensor sz  = ttnn::silu(d_z, dram_cfg);
+            Tensor yo  = ttnn::multiply(sz, rd, std::nullopt, dram_cfg); sz.deallocate(true); rd.deallocate(true);
+            yo.deallocate(true);
+        };
+        run_unf(); Synchronize(dev);
+        const int iters = 20;
+        auto t0 = Clock::now();
+        for (int it = 0; it < iters; ++it) run_unf();
+        Synchronize(dev);
+        double unfused_us = us_since(t0) / iters;
+
+        // 2. Custom Bare-Metal RISC-V Single-Pass Fused L1 Mamba-2 SSD (9 contiguous CBs!)
+        Program prog = CreateProgram();
+        auto [nc, all_cores, cg1, cg2, nt1, nt2] = split_work_to_cores(grid, num_tiles);
+        const uint32_t tb = 2048u;
+        for (uint32_t ci = 0; ci < 9u; ++ci) {
+            auto idx = static_cast<tt::CBIndex>(ci);
+            CreateCircularBuffer(prog, all_cores,
+                CircularBufferConfig(16u * tb, {{idx, tt::DataFormat::Float16_b}}).set_page_size(idx, tb));
+        }
+        auto r_id = CreateKernel(prog, k_reader, all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        auto w_id = CreateKernel(prog, k_writer, all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+        auto c_id = CreateKernel(prog, k_compute, all_cores,
+            ComputeConfig{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = false, .math_approx_mode = false});
+
+        uint32_t toff = 0;
+        const uint32_t gy = static_cast<uint32_t>(grid.y);
+        for (uint32_t i = 0; i < nc; ++i) {
+            CoreCoord c{i / gy, i % gy};
+            uint32_t nt = cg1.contains(c) ? nt1 : nt2;
+            SetRuntimeArgs(prog, r_id, c, {d_hp.buffer()->address(), d_g.buffer()->address(),
+                                           d_bx.buffer()->address(), d_hn.buffer()->address(), toff, nt});
+            SetRuntimeArgs(prog, c_id, c, {nt, d_skip_bits});
+            SetRuntimeArgs(prog, w_id, c, {d_c.buffer()->address(), d_x.buffer()->address(),
+                                           d_z.buffer()->address(), d_y.buffer()->address(), toff, nt});
+            toff += nt;
+        }
+
+        EnqueueProgram(dev->command_queue(), prog, true);
+        auto got_h = read_dev_rows_f32(d_hn, sc.M, sc.N);
+        auto got_y = read_dev_rows_f32(d_y,  sc.M, sc.N);
+        double pcc_h = compute_pcc(ref_h, got_h);
+        double pcc_y = compute_pcc(ref_y, got_y);
+
+        auto t1 = Clock::now();
+        for (int it = 0; it < iters; ++it) EnqueueProgram(dev->command_queue(), prog, false);
+        Finish(dev->command_queue());
+        double fused_us = us_since(t1) / iters;
+
+        // 6 inputs + 2 outputs = 8 BF16 tensors (16 bytes/elem)
+        double bw_gbs = (16.0 * nelem / 1e9) / (fused_us / 1e6);
+        double speedup = unfused_us / fused_us;
+
+        std::cout << "  [" << std::setw(4) << card_name << " | " << std::setw(26) << sc.label
+                  << " | " << std::setw(3) << nc << "/" << total_cores << "c] "
+                  << "Unfused=" << std::fixed << std::setprecision(1) << std::setw(7) << unfused_us << " us"
+                  << " | FusedL1=" << std::setw(7) << fused_us << " us"
+                  << " | Speedup=" << std::setprecision(2) << speedup << "x"
+                  << " | BW=" << std::setprecision(1) << bw_gbs << " GB/s"
+                  << " | PCC_H=" << std::setprecision(6) << pcc_h
+                  << " | PCC_Y=" << pcc_y << "\n";
+
+        csv << card_name << "," << sc.label << "," << sc.M << "," << sc.N << "," << nc << ","
+            << std::fixed << std::setprecision(2) << unfused_us << "," << fused_us << ","
+            << std::setprecision(3) << speedup << "," << std::setprecision(1) << bw_gbs << ","
+            << std::setprecision(6) << pcc_h << "," << pcc_y << "\n";
+
+        d_hp.deallocate(true); d_g.deallocate(true); d_bx.deallocate(true); d_c.deallocate(true);
+        d_x.deallocate(true);  d_z.deallocate(true); d_hn.deallocate(true); d_y.deallocate(true);
+    }
+}
+
 int main(int argc, char** argv) {
     UmdProcessLock lock;
     std::string out_dir = "data";
@@ -1120,6 +1257,12 @@ int main(int argc, char** argv) {
     run_phase2g_fused_bitnet158_linear(e150, "e150", csv2g);
     run_phase2g_fused_bitnet158_linear(e75,  "e75",  csv2g);
     csv2g.close();
+
+    std::ofstream csv2h(out_dir + "/phase2h_fused_mamba2_ssd.csv");
+    csv2h << "card,shape_label,M,N,cores_used,unfused_us,fused_l1_us,speedup,fused_bw_gbs,pcc_h,pcc_y\n";
+    run_phase2h_fused_mamba2_ssd(e150, "e150", csv2h);
+    run_phase2h_fused_mamba2_ssd(e75,  "e75",  csv2h);
+    csv2h.close();
 
     tt::tt_metal::detail::CloseDevices(devs);
     std::cout << "\n=== PHASE 2 COMPLETE ===\n";
